@@ -126,9 +126,10 @@ class IocControlService:
         if action == "stop":
             if t.self_heals:
                 raise IocControlError(
-                    f"{t.app_name} syncs automatically with self-heal: ArgoCD would start {t.ioc} "
-                    "again within minutes. Stopping it needs its automatic sync turned off (or disable: true in "
-                    "the beamline repo).")
+                    f"{t.app_name} syncs automatically with self-heal: ArgoCD would start {t.ioc} again within "
+                    "minutes, so it was not stopped. ARGUS cannot change an Application's sync policy: a person "
+                    "has to turn its automatic sync off in ArgoCD (or set disable: true for the IOC in the beamline "
+                    "repo), after which ARGUS can stop it.")
             if t.workload.replicas == 0:
                 raise IocControlError(f"{t.ioc} is already stopped (0 replicas).")
         if action == "start":
