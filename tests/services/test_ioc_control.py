@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pytest
+
+from argus.services.ioc_control import IocControlError, IocControlService
+
+
+@dataclass
+class Workload:
+    kind: str
+    name: str
+    instance: str
+    replicas: int
+    ready_replicas: int
+    argocd_app: str | None
+
+
+@dataclass
+class Pod:
+    name: str
+
+
+def _app(name, dest="sparc", self_heal=False, phase=None):
+    sync = {"automated": {"prune": True, "selfHeal": True}} if self_heal else {}
+    return {"metadata": {"name": name}, "spec": {"destination": {"namespace": dest}, "syncPolicy": sync},
+            "status": {"sync": {"status": "Synced"}, "health": {"status": "Healthy"},
+                       **({"operationState": {"phase": phase}} if phase else {})}}
+
+
+class K8s:
+    def __init__(self, workloads, apps):
+        self.workloads, self.apps = workloads, apps
+        self.scaled, self.synced, self.deleted = [], [], []
+
+    async def list_ioc_workloads(self, ns):
+        return self.workloads
+
+    async def get_argocd_application(self, name, ns):
+        return self.apps.get(name)
+
+    async def scale_ioc_workload(self, kind, name, ns, replicas):
+        self.scaled.append((name, replicas))
+
+    async def sync_argocd_application(self, name, ns, *, initiated_by):
+        self.synced.append((name, initiated_by))
+
+    async def list_iocs(self, ns, *, label_selector=None):
+        return [Pod("sbncamera-02-0")] if "sbncamera-02" in (label_selector or "") else []
+
+    async def restart_pod(self, name, ns):
+        self.deleted.append(name)
+
+
+def _service(**apps):
+    workloads = [
+        Workload("StatefulSet", "sbncamera-02", "sbncamera-02", 1, 1, "sparc-sbncamera-02-ioc"),
+        Workload("StatefulSet", "llrfs01", "llrfs01", 1, 1, "sparc-llrfs01-ioc"),
+        Workload("StatefulSet", "handmade", "handmade", 0, 0, None),
+        Workload("StatefulSet", "elsewhere", "elsewhere", 1, 1, "btf-elsewhere-ioc"),
+    ]
+    defaults = {"sparc-sbncamera-02-ioc": _app("sparc-sbncamera-02-ioc"),
+                "sparc-llrfs01-ioc": _app("sparc-llrfs01-ioc", self_heal=True),
+                "btf-elsewhere-ioc": _app("btf-elsewhere-ioc", dest="btf")}
+    k8s = K8s(workloads, {**defaults, **apps})
+    return IocControlService(k8s, "sparc"), k8s
+
+
+async def test_stop_scales_to_zero_and_start_syncs_the_app():
+    svc, k8s = _service()
+    assert "scale StatefulSet sbncamera-02" in await svc.preview("stop", "sbncamera-02")
+    await svc.run("stop", "sbncamera-02")
+    assert k8s.scaled == [("sbncamera-02", 0)]
+    await svc.run("start", "sbncamera-02-0", user="argus:jdoe")        # a pod name finds its IOC
+    assert k8s.synced == [("sparc-sbncamera-02-ioc", "argus:jdoe")]
+
+
+async def test_stop_is_refused_when_argocd_would_undo_it():
+    svc, k8s = _service()
+    with pytest.raises(IocControlError, match="self-heal"):
+        await svc.preview("stop", "llrfs01")
+    with pytest.raises(IocControlError, match="self-heal"):
+        await svc.run("stop", "llrfs01")
+    assert k8s.scaled == []
+
+
+async def test_restart_deletes_the_pod():
+    svc, k8s = _service()
+    out = await svc.run("restart", "sbncamera-02")
+    assert out["restarted"] == ["sbncamera-02-0"] and k8s.deleted == ["sbncamera-02-0"]
+
+
+async def test_unmanaged_ioc_starts_by_scaling_and_cannot_be_restarted_while_stopped():
+    svc, k8s = _service()
+    with pytest.raises(IocControlError, match="start it instead"):
+        await svc.run("restart", "handmade")
+    await svc.run("start", "handmade")
+    assert k8s.scaled == [("handmade", 1)] and k8s.synced == []
+
+
+async def test_guards():
+    svc, _ = _service(**{"sparc-sbncamera-02-ioc": _app("sparc-sbncamera-02-ioc", phase="Running")})
+    with pytest.raises(IocControlError, match="already syncing"):
+        await svc.run("start", "sbncamera-02")
+    with pytest.raises(IocControlError, match="not touched"):
+        await svc.run("start", "elsewhere")                              # its app deploys into btf
+    with pytest.raises(IocControlError, match="only"):
+        await svc.run("stop", "sbncamera-02", "btf")                     # another namespace
+    with pytest.raises(IocControlError, match="No IOC"):
+        await svc.run("stop", "nothing")
+    with pytest.raises(IocControlError, match="already stopped"):
+        await svc.run("stop", "handmade")
