@@ -28,9 +28,10 @@ class IocControlError(ArgusError):
 
 @dataclass
 class IocTarget:
-    workload: Any                      # IocWorkload
+    workload: Any                      # IocWorkload; None when the IOC is not deployed
     app: dict | None                   # the ArgoCD Application, when one manages it
     namespace: str
+    ioc: str = ""
 
     @property
     def app_name(self) -> str | None:
@@ -52,6 +53,8 @@ class IocTarget:
 
     def describe(self) -> str:
         w = self.workload
+        if w is None:
+            return f"not deployed in {self.namespace} ({self.app_state})"
         return (f"{w.kind} {w.name} in {self.namespace} ({w.ready_replicas}/{w.replicas} ready; {self.app_state})")
 
 
@@ -73,51 +76,67 @@ class IocControlService:
         found = [w for w in workloads if name.lower() in (w.instance.lower(), w.name.lower())] or \
                 [w for w in workloads if stem.lower() in (w.instance.lower(), w.name.lower())]
         if not found:
-            raise IocControlError(f"No IOC '{name}' is deployed in '{ns}' (ioc-chart StatefulSets/Deployments).")
+            # Not deployed (never synced, or its workload is gone): its Application, by epik8s' naming
+            # <namespace>-<ioc>-ioc, can still be started.
+            # The full name first: IOC names often end in digits (thor-rasb-test-01), like a pod's ordinal.
+            for ioc_name in dict.fromkeys([name.lower(), stem.lower()]):
+                app = await self._k8s.get_argocd_application(f"{ns}-{ioc_name}-ioc", self._argocd)
+                if app is not None:
+                    self._same_namespace(app, ns)
+                    return IocTarget(workload=None, app=app, namespace=ns, ioc=ioc_name)
+            raise IocControlError(f"No IOC '{name}' is deployed in '{ns}', and there is no ArgoCD Application "
+                                  f"{ns}-{name.lower()}-ioc to start it from.")
         if len(found) > 1:
             raise IocControlError(f"'{name}' matches several workloads: "
                                   + ", ".join(f"{w.kind} {w.name}" for w in found) + ". Name one.")
         workload = found[0]
         app = await self._k8s.get_argocd_application(workload.argocd_app, self._argocd) if workload.argocd_app else None
         if app is not None:
-            dest = ((app.get("spec") or {}).get("destination") or {}).get("namespace")
-            if dest and dest != ns:
-                raise IocControlError(f"ArgoCD Application {workload.argocd_app} deploys into '{dest}', not '{ns}': "
-                                      "not touched.")
-        return IocTarget(workload=workload, app=app, namespace=ns)
+            self._same_namespace(app, ns)
+        return IocTarget(workload=workload, app=app, namespace=ns, ioc=workload.instance)
+
+    @staticmethod
+    def _same_namespace(app: dict, ns: str) -> None:
+        dest = ((app.get("spec") or {}).get("destination") or {}).get("namespace")
+        if dest and dest != ns:
+            raise IocControlError(f"ArgoCD Application {app['metadata']['name']} deploys into '{dest}', not "
+                                  f"'{ns}': not touched.")
 
     async def preview(self, action: str, ioc: str, namespace: str | None = None) -> str:
         t = await self.target(ioc, namespace)
         self._check(action, t)
         if action == "stop":
-            return (f"Stop IOC {t.workload.instance}: scale {t.describe()} to 0 replicas. Its PVs go offline until it "
+            return (f"Stop IOC {t.ioc}: scale {t.describe()} to 0 replicas. Its PVs go offline until it "
                     "is started again; the beamline repo is not changed.")
         if action == "start":
             if t.app is None:
-                return f"Start IOC {t.workload.instance}: scale {t.describe()} to 1 replica (not managed by ArgoCD)."
-            return (f"Start IOC {t.workload.instance}: sync ArgoCD Application {t.app_name} to its target revision "
+                return f"Start IOC {t.ioc}: scale {t.describe()} to 1 replica (not managed by ArgoCD)."
+            return (f"Start IOC {t.ioc}: sync ArgoCD Application {t.app_name} to its target revision "
                     f"(applies the beamline repo's manifests, replicas included). Now: {t.describe()}.")
-        return (f"Restart IOC {t.workload.instance}: delete its pod so {t.describe()} starts a new one. Its PVs go "
+        return (f"Restart IOC {t.ioc}: delete its pod so {t.describe()} starts a new one. Its PVs go "
                 "offline until it is back.")
 
     @staticmethod
     def _check(action: str, t: IocTarget) -> None:
         if action not in ACTIONS:
             raise ValidationError(f"action must be one of {', '.join(ACTIONS)}.")
+        if t.workload is None and action != "start":
+            raise IocControlError(f"{t.ioc} is not deployed ({t.app_state}): there is nothing to {action}; start it "
+                                  "instead.")
         if action == "stop":
             if t.self_heals:
                 raise IocControlError(
-                    f"{t.app_name} syncs automatically with self-heal: ArgoCD would start {t.workload.instance} "
+                    f"{t.app_name} syncs automatically with self-heal: ArgoCD would start {t.ioc} "
                     "again within minutes. Stopping it needs its automatic sync turned off (or disable: true in "
                     "the beamline repo).")
             if t.workload.replicas == 0:
-                raise IocControlError(f"{t.workload.instance} is already stopped (0 replicas).")
+                raise IocControlError(f"{t.ioc} is already stopped (0 replicas).")
         if action == "start":
             phase = ((t.app or {}).get("status", {}).get("operationState") or {}).get("phase")
             if phase == "Running":
                 raise IocControlError(f"{t.app_name} is already syncing: wait for it to finish.")
-        if action == "restart" and t.workload.replicas == 0:
-            raise IocControlError(f"{t.workload.instance} is stopped (0 replicas): start it instead.")
+        if action == "restart" and t.workload is not None and t.workload.replicas == 0:
+            raise IocControlError(f"{t.ioc} is stopped (0 replicas): start it instead.")
 
     async def run(self, action: str, ioc: str, namespace: str | None = None, *, user: str = "argus") -> dict:
         t = await self.target(ioc, namespace)
@@ -125,18 +144,18 @@ class IocControlService:
         w = t.workload
         if action == "stop":
             await self._k8s.scale_ioc_workload(w.kind, w.name, t.namespace, 0)
-            return {"ioc": w.instance, "stopped": f"{w.kind} {w.name} scaled to 0", "argocd": t.app_state,
+            return {"ioc": t.ioc, "stopped": f"{w.kind} {w.name} scaled to 0", "argocd": t.app_state,
                     "next_step": "Start it again with action start (a sync of its ArgoCD Application)."}
         if action == "start":
             if t.app is None:
                 await self._k8s.scale_ioc_workload(w.kind, w.name, t.namespace, 1)
-                return {"ioc": w.instance, "started": f"{w.kind} {w.name} scaled to 1 (not managed by ArgoCD)"}
+                return {"ioc": t.ioc, "started": f"{w.kind} {w.name} scaled to 1 (not managed by ArgoCD)"}
             await self._k8s.sync_argocd_application(t.app_name, self._argocd, initiated_by=user)
-            return {"ioc": w.instance, "started": f"ArgoCD sync of {t.app_name} requested",
+            return {"ioc": t.ioc, "started": f"ArgoCD sync of {t.app_name} requested",
                     "next_step": "The pod comes up in a minute or so; check it with inspect_pod."}
         pods = await self._k8s.list_iocs(t.namespace, label_selector=f"app.kubernetes.io/instance={w.instance}")
         if not pods:
-            raise IocControlError(f"{w.instance} has no pod to restart.")
+            raise IocControlError(f"{t.ioc} has no pod to restart.")
         for pod in pods:
             await self._k8s.restart_pod(pod.name, t.namespace)
-        return {"ioc": w.instance, "restarted": [p.name for p in pods]}
+        return {"ioc": t.ioc, "restarted": [p.name for p in pods]}

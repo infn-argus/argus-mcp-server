@@ -111,3 +111,20 @@ async def test_guards():
         await svc.run("stop", "nothing")
     with pytest.raises(IocControlError, match="already stopped"):
         await svc.run("stop", "handmade")
+
+
+async def test_an_undeployed_ioc_can_be_started_from_its_application():
+    svc, k8s = _service(**{"sparc-newioc-ioc": _app("sparc-newioc-ioc")})
+    assert "not deployed in sparc" in await svc.preview("start", "newioc")
+    await svc.run("start", "newioc")
+    assert k8s.synced == [("sparc-newioc-ioc", "argus")]
+    with pytest.raises(IocControlError, match="start it instead"):
+        await svc.run("stop", "newioc")
+    with pytest.raises(IocControlError, match="no ArgoCD Application sparc-ghost-ioc"):
+        await svc.run("start", "ghost")
+
+
+async def test_an_ioc_name_ending_in_digits_is_not_taken_for_a_pod_name():
+    svc, k8s = _service(**{"sparc-thor-rasb-test-01-ioc": _app("sparc-thor-rasb-test-01-ioc")})
+    await svc.run("start", "thor-rasb-test-01")
+    assert k8s.synced == [("sparc-thor-rasb-test-01-ioc", "argus")]
