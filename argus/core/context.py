@@ -45,6 +45,7 @@ from argus.services.knowledge_service import KnowledgeService
 from argus.services.operations_service import OperationsService, ProcedureRegistry
 from argus.services.magnet_service import MagnetService
 from argus.services.infra_report import InfraReportService
+from argus.services.ioc_control import IocControlService
 from argus.services.report_service import ReportService
 from argus.services.saverestore_service import SaveRestoreService
 
@@ -100,6 +101,8 @@ class AppContext:
     report_service: ReportService | None = None
     # inspect_node without a node: the infrastructure report (Prometheus, Loki).
     infra_report: InfraReportService | None = None
+    # restart_ioc's start/stop: scale an IOC, sync its ArgoCD Application.
+    ioc_control: IocControlService | None = None
 
     @classmethod
     def build(cls, settings: Settings | None = None) -> AppContext:
@@ -239,4 +242,7 @@ class AppContext:
             report_service=ReportService(knowledge=knowledge_service, operations=operations_service, archiver=archiver),
             infra_report=InfraReportService(prometheus, loki, settings.kubernetes.default_namespace)
             if prometheus.is_configured() else None,
+            ioc_control=IocControlService(kubernetes, settings.kubernetes.default_namespace,
+                                          settings.kubernetes.argocd_namespace)
+            if kubernetes.is_configured() else None,
         )

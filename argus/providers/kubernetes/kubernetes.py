@@ -354,6 +354,50 @@ class KubernetesProvider:
             raise KubernetesUnavailableError(f"Kubernetes API unreachable: {exc}") from exc
         return {item["metadata"]["name"] for item in result.get("items", [])}
 
+    async def get_argocd_application(self, name: str, argocd_namespace: str) -> dict | None:
+        """One ArgoCD Application (needs applications get in ArgoCD's namespace); None if it does not exist."""
+        self._require_configured()
+        ns = _check_name("namespace", argocd_namespace)
+        _check_name("application", name)
+        from kubernetes.client import CustomObjectsApi
+
+        try:
+            return await asyncio.to_thread(
+                CustomObjectsApi().get_namespaced_custom_object, "argoproj.io", "v1alpha1", ns, "applications", name
+            )
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "status", None) == 404:
+                return None
+            if getattr(exc, "status", None) == 403:
+                raise KubernetesUnavailableError(
+                    f"Reading ArgoCD Applications in '{ns}' is forbidden: ARGUS's ServiceAccount needs "
+                    "applications.argoproj.io get there (argus-helm-chart argusMcp.rbac.leftoverDetection)."
+                ) from exc
+            raise KubernetesUnavailableError(f"Kubernetes API unreachable: {exc}") from exc
+
+    async def sync_argocd_application(self, name: str, argocd_namespace: str, *, initiated_by: str) -> None:
+        """Ask ArgoCD to sync an Application to its target revision - what the UI's Sync button does: set its
+        `operation` (needs applications patch in ArgoCD's namespace)."""
+        self._require_configured()
+        ns = _check_name("namespace", argocd_namespace)
+        _check_name("application", name)
+        from kubernetes.client import CustomObjectsApi
+
+        body = {"operation": {"initiatedBy": {"username": initiated_by},
+                              "sync": {"syncStrategy": {"apply": {}}}}}
+        try:
+            await asyncio.to_thread(
+                CustomObjectsApi().patch_namespaced_custom_object, "argoproj.io", "v1alpha1", ns, "applications",
+                name, body,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "status", None) == 403:
+                raise KubernetesUnavailableError(
+                    f"Syncing ArgoCD Applications in '{ns}' is forbidden: ARGUS's ServiceAccount needs "
+                    "applications.argoproj.io patch there (argus-helm-chart argusMcp.rbac.iocControl)."
+                ) from exc
+            raise KubernetesUnavailableError(f"Could not sync ArgoCD Application '{name}': {exc}") from exc
+
     async def scale_ioc_workload(self, kind: str, name: str, namespace: str, replicas: int) -> None:
         self._require_configured()
         ns = _check_name("namespace", namespace)
@@ -365,6 +409,11 @@ class KubernetesProvider:
         try:
             await asyncio.to_thread(patcher, name, ns, {"spec": {"replicas": replicas}})
         except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "status", None) == 403:
+                raise KubernetesUnavailableError(
+                    f"Scaling {kind} '{name}' is forbidden: ARGUS's ServiceAccount needs {kind.lower()}s/scale "
+                    "patch (argus-helm-chart argusMcp.rbac.iocControl or leftoverCleanup)."
+                ) from exc
             raise KubernetesUnavailableError(f"Could not scale {kind} '{name}': {exc}") from exc
 
     async def delete_ioc_workload(self, kind: str, name: str, namespace: str) -> None:
