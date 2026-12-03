@@ -87,6 +87,7 @@ input schemas, enforced by
 | `search_documentation` | Search technical documentation (local TF-IDF by default, or RAGFLOW — see [providers.md](docs/providers.md)) |
 | `list_beamline_devices` | Structured device inventory (IOCs, zones, devgroup/devfunc) parsed from a beamline's deploy YAML, or read from the ARGUS Knowledge Hub |
 | `list_knowledge_hub_workspaces` | The ARGUS Knowledge Hub workspaces this server reads from (only when the hub is configured) |
+| `where_is` | Where an object physically is (rack, room, floor, building) and how far others are from it, from the Knowledge Hub; the floor plan with them marked is shown in the chat (only when the hub is configured) |
 | `get_config_history` | Read a beamline config file's current content, git history, or a commit's diff (GitHub/GitLab) |
 | `search_knowledge_base` | Search issues/tickets across configured repos for past problems and resolutions (GitHub/GitLab) |
 | `search_snapshots` | Search/browse Phoebus save-and-restore configurations and snapshots (read-only) |
