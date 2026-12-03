@@ -86,16 +86,18 @@ TOOLS = [
         description=(
             "Where a device or other object physically is, from the ARGUS Knowledge Hub: the places it is in, "
             "nearest first (rack, room, floor, building), and the floor plan it is on - its own point or its "
-            "rack's. With relative_to (other objects, comma-separated keys or names), where they are too and "
+            "rack's. With relative_to (other objects, comma-separated keys), where they are too and "
             "how far from the first and which way, said as '<other> is N m <direction> of <first>': keep that "
             "direction as it is. When they are on a floor plan, the plan with them marked is shown to the "
-            "person under your answer. Say when a point is the rack's rather than the object's own."
+            "person under your answer. Say when a point is the rack's rather than the object's own. It takes "
+            "the hub's key or uid, not a device name: get them from list_beamline_devices first (its `link` "
+            "holds the key)."
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "uid_or_key": {"type": "string", "description": "The object's key, name or uid"},
-                "relative_to": {"type": "string", "description": "Other objects to place with respect to it, comma-separated"},
+                "uid_or_key": {"type": "string", "description": "The object's key or uid in the hub (not its name)"},
+                "relative_to": {"type": "string", "description": "Other objects' keys or uids, comma-separated"},
                 "workspace": {"type": "string", "description": "Ask only in this workspace (list_knowledge_hub_workspaces)"},
             },
             "required": ["uid_or_key"],
