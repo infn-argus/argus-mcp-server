@@ -211,12 +211,22 @@ class ToolRegistry:
         return None
 
 
+# Tells the chat the page's height, so it shows all of it (MCP-UI "ui-size-change"). Repeated: on load, a
+# few times after (the host may start listening late), and whenever the content's size changes.
+_SIZE_SCRIPT = """<script>
+function size(){try{parent.postMessage({type:"ui-size-change",payload:{height:Math.ceil(document.body.getBoundingClientRect().height)}},"*")}catch(e){}}
+size();window.addEventListener("load",size);[100,400,1200,3000].forEach(function(t){setTimeout(size,t)});
+if(window.ResizeObserver){new ResizeObserver(size).observe(document.body)}
+</script>"""
+
+
 def confirmation_card(tool: str, action: str, code: str, ttl_seconds: int) -> EmbeddedResource:
     """The confirmation shown to the person: what will happen, and the code to type back to confirm it.
     A ui:// page, so the chat renders it and the model never reads it."""
     minutes = max(1, ttl_seconds // 60)
-    # LibreChat shows a card placed in the answer at a fixed 150 px (it ignores ui-size-change there):
-    # the code and how to use it come first, the action below - the card scrolls for the rest.
+    # LibreChat starts a card at 150 px and grows it on ui-size-change - but only once it listens, which
+    # can be after the page's first message: the card says its size again when loaded and when it changes
+    # (_SIZE_SCRIPT). The code still comes first, so it shows even at 150 px.
     page = f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Confirm {html.escape(tool)}</title>
 <style>body{{margin:0;font-family:system-ui,sans-serif;background:#fff8e6;color:#222}}
@@ -229,10 +239,7 @@ def confirmation_card(tool: str, action: str, code: str, ttl_seconds: int) -> Em
 <span class="k" data-confirmation-code="{code}">{code[:3]} {code[3:]}</span></div>
 <p class="n">ARGUS asks you to confirm the change below. To cancel, just don't send the code. It is valid for {minutes} minutes, only for this exact change.</p>
 <p class="a">{html.escape(action)}</p>
-</div><script>
-function size(){{try{{parent.postMessage({{type:"ui-size-change",payload:{{height:document.body.scrollHeight,width:document.body.scrollWidth}}}},"*")}}catch(e){{}}}}
-size();window.addEventListener("resize",size);
-</script></body></html>"""
+</div>{_SIZE_SCRIPT}</body></html>"""
     return EmbeddedResource(
         type="resource",
         resource=TextResourceContents(uri=f"ui://argus/confirm/{uuid.uuid4().hex}", mimeType="text/html", text=page),
