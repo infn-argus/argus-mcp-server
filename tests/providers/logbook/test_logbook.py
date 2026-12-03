@@ -286,3 +286,16 @@ async def test_attachments_with_the_same_file_name_are_refused_before_sending():
         with caller_token_scope("eyJuser"), pytest.raises(LogbookQueryError, match="file names must differ"):
             await _configured().create_entry("t", "x", ["ops"], attachments=files)
         assert not put.called
+
+
+@respx.mock
+async def test_a_logbook_name_is_taken_as_written_and_case_is_ignored_only_when_unambiguous():
+    # BTF's Olog has both "TEST" and "test" (2026-12-03): "TEST" was posted to "test".
+    respx.get("http://olog.test/Olog/logbooks").mock(return_value=httpx.Response(
+        200, json=[{"name": "TEST"}, {"name": "test"}, {"name": "operations"}]))
+    provider = _configured()
+    assert await provider.resolve_logbooks(["TEST"]) == ["TEST"]
+    assert await provider.resolve_logbooks(["test"]) == ["test"]
+    assert await provider.resolve_logbooks(["Operations"]) == ["operations"]
+    with pytest.raises(LogbookRefusedError, match="'Test' could be any of the logbooks 'TEST', 'test'"):
+        await provider.resolve_logbooks(["Test"])

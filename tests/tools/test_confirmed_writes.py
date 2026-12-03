@@ -5,6 +5,8 @@ import json
 import httpx
 import respx
 
+from tests.confirm import card_code, payload
+
 from argus.config.settings import LogbookSettings
 from argus.core.context import AppContext
 from argus.core.request_context import caller_token_scope, confirm_writes_scope
@@ -29,7 +31,7 @@ def _with_olog(app_context: AppContext) -> AppContext:
 
 
 def _payload(response) -> dict:
-    return json.loads(response[0].text)
+    return payload(response)
 
 
 def test_only_write_tools_gain_confirmation_and_only_for_confirming_clients():
@@ -128,3 +130,59 @@ async def test_another_user_cannot_use_someone_elses_confirmation(app_context: A
                 await registry.dispatch("create_logbook_entry", {**args, "confirmation_id": first["confirmation_id"]}, ctx)
             )
     assert stolen["code"] == "confirmation_invalid" and not route.called
+
+
+# --- the code is for the person, not the model ------------------------------
+
+
+async def test_the_model_gets_no_code_only_the_person_does(app_context: AppContext):
+    registry = build_registry()
+    args = {"pv_name": "QF12:CURRENT", "value": 7.5}
+    with confirm_writes_scope(True):
+        response = await registry.dispatch("set_pv", dict(args), app_context)
+        seen_by_model = json.loads(response[0].text)
+        code = card_code(response)
+        assert seen_by_model["status"] == "confirmation_required" and "confirmation_id" not in seen_by_model
+        assert code and len(code) == 6 and code not in response[0].text
+        card = response[1].resource
+        assert card.mimeType == "text/html" and "Write 7.5 to PV QF12:CURRENT" in card.text
+
+        # What the BTF model did on 2026-12-03: confirm its own preview, with whatever id it has.
+        for guess in ("confirm", "000000", seen_by_model.get("request_id", "x")):
+            refused = _payload(await registry.dispatch("set_pv", {**args, "confirmation_id": guess}, app_context))
+            assert refused["code"] == "confirmation_invalid"
+        assert app_context.epics_ca.values["QF12:CURRENT"] == 4.2
+
+        # The person types the code back, however they write it.
+        typed = f"{code[:3]} {code[3:]}"
+        done = _payload(await registry.dispatch("set_pv", {**args, "confirmation_id": typed}, app_context))
+    assert done["status"] == "success" and app_context.epics_ca.values["QF12:CURRENT"] == 7.5
+
+
+def test_a_code_passed_as_a_number_keeps_its_leading_zero():
+    from argus.mcp_server.confirmation import ConfirmationStore
+
+    store = ConfirmationStore()
+    store._pending.clear()
+    code = store.issue("set_pv", {"pv_name": "A"}, "user:1", code=True)
+    store._pending["012345"] = store._pending.pop(code)
+    assert store.redeem(12345, "set_pv", {"pv_name": "A"}, "user:1") is None
+
+
+def test_guessing_codes_cancels_the_callers_pending_confirmations():
+    from argus.mcp_server.confirmation import MAX_WRONG_CODES, ConfirmationStore
+
+    store = ConfirmationStore()
+    code = store.issue("set_pv", {"pv_name": "A"}, "user:1", code=True)
+    other = store.issue("set_pv", {"pv_name": "A"}, "user:2", code=True)
+    wrong = [f"{(int(code) + n) % 10**6:06d}" for n in range(1, MAX_WRONG_CODES + 1)]
+    answers = [store.redeem(w, "set_pv", {"pv_name": "A"}, "user:1") for w in wrong if w != other]
+    assert "too many wrong" in answers[-1]
+    assert "unknown or expired" in store.redeem(code, "set_pv", {"pv_name": "A"}, "user:1")
+    assert store.redeem(other, "set_pv", {"pv_name": "A"}, "user:2") is None  # another user's is untouched
+
+
+def test_confirming_clients_are_told_to_ask_for_the_code():
+    tools = {t.name: t for t in build_registry().list_tools(confirm_writes=True)}
+    assert "6-digit confirmation code, which you cannot see" in tools["set_pv"].description
+    assert "code the user typed" in tools["set_pv"].inputSchema["properties"]["confirmation_id"]["description"]

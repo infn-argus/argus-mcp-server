@@ -6,6 +6,8 @@ import httpx
 import pytest
 import respx
 
+from tests.confirm import payload
+
 from argus.config.settings import SaveRestoreSettings
 from argus.core.context import AppContext
 from argus.core.request_context import caller_token_scope, confirm_writes_scope
@@ -110,7 +112,7 @@ async def test_create_configuration_previews_the_real_pvs_then_creates_it_as_the
     ctx, registry = _ctx(app_context), build_registry()
     args = {"name": "Quads", "folder": "BTF_CONF", "devices": ["QUATB001", "VGTB01"]}
     with confirm_writes_scope(True), caller_token_scope("eyJuser"):
-        first = json.loads((await registry.dispatch("create_saverestore_configuration", dict(args), ctx))[0].text)
+        first = payload(await registry.dispatch("create_saverestore_configuration", dict(args), ctx))
         assert first["status"] == "confirmation_required" and not created.called
         assert "configuration /BTF_CONF/Quads under your name, with 2 PV(s)" in first["action"]
         assert "BTF:MAG:DANFYSIK:QUATB001:CURRENT_SP (readback BTF:MAG:DANFYSIK:QUATB001:CURRENT_RB)" in first["action"]
@@ -159,7 +161,7 @@ async def test_a_snapshot_of_a_configuration_by_path_is_read_by_the_service_then
     ctx, registry = _ctx(app_context), build_registry()
     args = {"configuration": "BTF_CONF/quadrupoles", "name": "before energy change", "comment": "ramp to 500 MeV"}
     with confirm_writes_scope(True), caller_token_scope("eyJuser"):
-        first = json.loads((await registry.dispatch("take_saverestore_snapshot", dict(args), ctx))[0].text)
+        first = payload(await registry.dispatch("take_saverestore_snapshot", dict(args), ctx))
         assert first["status"] == "confirmation_required" and not taken.called and not saved.called
         assert "of the configuration /BTF_CONF/Quadrupoles under your name" in first["action"]
         done = json.loads((await registry.dispatch(
