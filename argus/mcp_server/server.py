@@ -60,7 +60,9 @@ def build_registry(settings: Settings | None = None) -> ToolRegistry:
     registry.register_many(KNOWLEDGE_TOOLS)
     registry.register_many(SAVERESTORE_TOOLS)
     registry.register_many(MAGNET_TOOLS)
-    if settings and settings.knowledge_hub.url and settings.knowledge_hub.token:
+    # The hub asked with a service token or as the person calling (KNOWLEDGE_HUB_AS_CALLER), as the client does.
+    hub = settings.knowledge_hub if settings else None
+    if hub and hub.url and (hub.token or hub.as_caller):
         registry.register_many(HUB_TOOLS)
     return registry
 

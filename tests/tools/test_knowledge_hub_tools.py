@@ -139,3 +139,13 @@ async def test_where_is_passes_on_the_hubs_floor_plan_page(hub_env):
 
     missing = await registry.dispatch("where_is", {"uid_or_key": "nowhere"}, ctx)
     assert json.loads(missing[0].text)["found"] is False and len(missing) == 1
+
+
+def test_the_hub_tools_are_offered_when_the_hub_is_asked_as_the_caller(monkeypatch):
+    """BTF, SPARC and EUAPS ask the hub as the person signed in, with no service token: where_is is there too."""
+    monkeypatch.setenv("KNOWLEDGE_HUB_URL", URL)
+    monkeypatch.setenv("KNOWLEDGE_HUB_AS_CALLER", "true")
+    names = {t.name for t in build_registry(_hub_settings()).list_tools()}
+    assert {"where_is", "list_knowledge_hub_workspaces"} <= names
+    monkeypatch.delenv("KNOWLEDGE_HUB_AS_CALLER")
+    assert "where_is" not in {t.name for t in build_registry(_hub_settings()).list_tools()}
