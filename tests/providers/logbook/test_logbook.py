@@ -216,7 +216,7 @@ async def test_update_entry_changes_only_the_given_fields_and_keeps_the_rest():
     }
     respx.get("http://olog.test/Olog/logs/1234").mock(return_value=httpx.Response(200, json=current))
     post = respx.post("http://olog.test/Olog/logs/1234").mock(
-        return_value=httpx.Response(200, json={**current, "description": "new text", "title": "old"})
+        return_value=httpx.Response(200, json={**current, "description": "new text", "source": "new text", "title": "old"})
     )
     with caller_token_scope("eyJuser"):
         entry = await _configured().update_entry("OLOG-SPARC-1234", text="new text")
@@ -273,3 +273,16 @@ async def test_a_forbidden_write_says_so_and_a_server_error_is_still_unavailable
         route.mock(return_value=httpx.Response(503, text="down"))
         with pytest.raises(LogbookUnavailableError):
             await _configured().create_entry("t", "x", ["Linac"])
+
+
+async def test_attachments_with_the_same_file_name_are_refused_before_sending():
+    # Olog pairs each uploaded file with its record by name: two alike would be ambiguous.
+    from argus.providers.logbook.models import LogbookAttachment
+
+    files = [LogbookAttachment("chart.png", b"1", "image/png"), LogbookAttachment("chart.png", b"2", "image/png")]
+    with respx.mock:
+        respx.get("http://olog.test/Olog/logbooks").mock(return_value=httpx.Response(200, json=[{"name": "ops"}]))
+        put = respx.put("http://olog.test/Olog/logs/multipart")
+        with caller_token_scope("eyJuser"), pytest.raises(LogbookQueryError, match="file names must differ"):
+            await _configured().create_entry("t", "x", ["ops"], attachments=files)
+        assert not put.called

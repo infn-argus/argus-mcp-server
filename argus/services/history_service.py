@@ -14,7 +14,7 @@ from argus.providers.archiver.models import ArchiverSeries
 from argus.providers.elastic.elasticsearch import ElasticsearchProvider
 from argus.providers.elastic.models import LogRecord
 from argus.providers.logbook.logbook import LogbookProvider
-from argus.providers.logbook.models import LogbookEntry
+from argus.providers.logbook.models import LogbookAttachment, LogbookEntry
 from argus.providers.loki.loki import LokiProvider
 from argus.providers.loki.models import LokiLogEntry
 
@@ -68,9 +68,14 @@ class HistoryService:
         )
 
     async def create_logbook_entry(
-        self, title: str, text: str, logbooks: list[str], tags: list[str] | None = None
+        self,
+        title: str,
+        text: str,
+        logbooks: list[str],
+        tags: list[str] | None = None,
+        attachments: list[LogbookAttachment] | None = None,
     ) -> LogbookEntry:
-        return await self._logbook.create_entry(title, text, logbooks, tags=tags)
+        return await self._logbook.create_entry(title, text, logbooks, tags=tags, attachments=attachments)
 
     async def check_logbook_write(self, logbooks: list[str] | None) -> list[str] | None:
         """Before a write is previewed: a valid sign-in, and the logbook names as Olog spells them."""
@@ -88,5 +93,10 @@ class HistoryService:
         text: str | None = None,
         logbooks: list[str] | None = None,
         tags: list[str] | None = None,
+        attachments: list[LogbookAttachment] | None = None,
+        append_text: str | None = None,
     ) -> LogbookEntry:
-        return await self._logbook.update_entry(entry_id, title=title, text=text, logbooks=logbooks, tags=tags)
+        return await self._logbook.update_entry(
+            entry_id, title=title, text=text, logbooks=logbooks, tags=tags,
+            attachments=attachments, append_text=append_text,
+        )

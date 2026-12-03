@@ -3,9 +3,11 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install dependencies
+# Install dependencies; then build matplotlib's font cache once here, rather
+# than on the first chart drawn in the pod
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -c "import matplotlib.font_manager"
 
 # Copy server source code
 COPY argus ./argus

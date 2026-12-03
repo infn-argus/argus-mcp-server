@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -10,7 +11,9 @@ from argus.core.errors import ValidationError
 from mcp.types import EmbeddedResource, TextResourceContents
 
 from argus.mcp_server.tools.registry import ATTACHMENTS_KEY, ToolDefinition
-from argus.services.plot_service import KINDS, MAX_PVS, PlotService
+from argus.providers.logbook.models import LogbookAttachment
+from argus.services.chart_image import HEIGHT_PX, WIDTH_PX, render_png
+from argus.services.plot_service import KINDS, MAX_PVS, PlotResult, PlotService, validate
 
 # 120 points draw a clear chart; a model that writes the chart re-types every
 # point (~2.5k tokens here), and 300 took long enough to hit LibreChat's
@@ -157,8 +160,39 @@ _PLOT_SCHEMA = {
     "required": ["pvs"],
 }
 
+# The logbook write tools take charts with plot_pv_history's own arguments.
+_MAX_CHARTS = 4
+_CHARTS_PROPERTY = {
+    "type": "array",
+    "minItems": 1,
+    "maxItems": _MAX_CHARTS,
+    "items": _PLOT_SCHEMA,
+    "description": "Charts to put in the entry, 1 to 4, each with the same arguments as plot_pv_history (pvs, "
+    "kind, start, end, bins, title). ARGUS draws each one again from the archive as an image, attaches it to "
+    "the entry and shows it after the text, with a link to the archiver's interactive view. To log a chart "
+    "shown in the chat, pass the arguments you gave plot_pv_history - with explicit start and end, so the "
+    "logbook shows the same window. Never paste chart data into the text.",
+}
+_CREATE_LOGBOOK_ENTRY_SCHEMA["properties"]["charts"] = _CHARTS_PROPERTY
 
-async def _plot_pv_history(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
+
+@dataclasses.dataclass
+class _ChartRequest:
+    pvs: list[str]
+    kind: str
+    start: datetime
+    end: datetime
+    bins: int
+    title: str | None
+
+    def describe(self) -> str:
+        return f"{self.title or self.kind} of {', '.join(self.pvs)} ({_iso(self.start)} to {_iso(self.end)})"
+
+
+def _chart_request(arguments: dict[str, Any]) -> _ChartRequest:
+    """plot_pv_history's arguments, checked - before anything is fetched."""
+    if not isinstance(arguments, dict):
+        raise ValidationError("Each chart must be an object with pvs (and kind, start, end, bins, title).")
     pvs = arguments.get("pvs")
     if isinstance(pvs, str):
         pvs = [pvs]
@@ -175,8 +209,20 @@ async def _plot_pv_history(arguments: dict[str, Any], ctx: AppContext) -> dict[s
     end = _parse_time(arguments.get("end"), now)
     start = start if start.tzinfo else start.replace(tzinfo=timezone.utc)
     end = end if end.tzinfo else end.replace(tzinfo=timezone.utc)
+    validate(pvs or [], kind, start, end)
+    return _ChartRequest(pvs, kind, start, end, bins, title)
 
-    result = await PlotService(ctx.archiver).plot(pvs or [], kind, start, end, bins=bins, title=title)
+
+async def _draw(request: _ChartRequest, ctx: AppContext) -> PlotResult:
+    return await PlotService(ctx.archiver).plot(
+        request.pvs, request.kind, request.start, request.end, bins=request.bins, title=request.title
+    )
+
+
+async def _plot_pv_history(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
+    request = _chart_request(arguments)
+    pvs, start, end = request.pvs, request.start, request.end
+    result = await _draw(request, ctx)
     payload: dict[str, Any] = dict(result.summary)
     viewer = ctx.history_service.archiver_viewer_url(pvs, start, end)
     if viewer:
@@ -303,9 +349,67 @@ _UPDATE_LOGBOOK_ENTRY_SCHEMA = {
             "items": {"type": "string"},
             "description": "New full list of tags. Omit to keep the current ones.",
         },
+        "charts": {
+            **_CHARTS_PROPERTY,
+            "description": _CHARTS_PROPERTY["description"] + " Here they are added after the entry's text, "
+            "next to its existing attachments; the other fields can be left out.",
+        },
     },
     "required": ["entry_id"],
 }
+
+
+# --- charts in logbook entries ---------------------------------------------
+#
+# The chat's chart is an interactive page that only the chat keeps. To put a
+# chart in Olog, the write tools take the same arguments as plot_pv_history;
+# ARGUS draws the chart again from the archive as a PNG, uploads it with the
+# entry and shows it in the text - ![](attachment/<id>){width= height=} is how
+# Olog's own web client embeds an uploaded image.
+
+# Shown in the entry at 3/4 of the PNG's size: sharp, and fits the page.
+_SHOWN_WIDTH = WIDTH_PX * 3 // 4
+_SHOWN_HEIGHT = HEIGHT_PX * 3 // 4
+
+
+def _chart_requests(arguments: dict[str, Any]) -> list[_ChartRequest]:
+    charts = arguments.get("charts")
+    if charts is None:
+        return []
+    if not isinstance(charts, list) or not 1 <= len(charts) <= _MAX_CHARTS:
+        raise ValidationError(f"charts must be a list of 1 to {_MAX_CHARTS} charts.")
+    return [_chart_request(c) for c in charts]
+
+
+async def _logbook_charts(
+    requests: list[_ChartRequest], ctx: AppContext
+) -> tuple[list[LogbookAttachment], str, list[dict[str, str]]]:
+    """Each chart drawn as a PNG: the files to upload, the Markdown that shows them, and what was attached."""
+    if not requests:
+        return [], "", []
+    results = await asyncio.gather(*(_draw(r, ctx) for r in requests))
+    attachments, blocks, attached = [], [], []
+    for n, (request, result) in enumerate(zip(requests, results), start=1):
+        png = await asyncio.to_thread(render_png, result)
+        attachment = LogbookAttachment(
+            filename=f"argus-{request.kind}-{n}-{uuid.uuid4().hex[:8]}.png", content=png, mime_type="image/png"
+        )
+        caption = result.heading.replace("[", "(").replace("]", ")")
+        line = f"*{caption}* - {_iso(request.start)} to {_iso(request.end)}, from the archiver"
+        viewer = ctx.history_service.archiver_viewer_url(request.pvs, request.start, request.end)
+        if viewer:
+            line += f" · [interactive view]({viewer})"
+        blocks.append(f"![{caption}](attachment/{attachment.id}){{width={_SHOWN_WIDTH} height={_SHOWN_HEIGHT}}}\n\n{line}")
+        attachments.append(attachment)
+        attached.append({"chart": request.describe(), "file": attachment.filename})
+    return attachments, "\n\n".join(blocks), attached
+
+
+def _describe_charts(requests: list[_ChartRequest]) -> str:
+    if not requests:
+        return ""
+    return (f" With {len(requests)} chart{'s' if len(requests) > 1 else ''} drawn by ARGUS from the archive, "
+            "attached as images and shown in the text: " + "; ".join(r.describe() for r in requests) + ".")
 
 
 async def _get_logbook_entry(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
@@ -321,13 +425,24 @@ async def _update_logbook_entry(arguments: dict[str, Any], ctx: AppContext) -> d
     if entry_id in (None, ""):
         raise ValidationError("entry_id is required.")
     changes = {k: arguments[k] for k in ("title", "text", "logbooks", "tags") if arguments.get(k) is not None}
-    if not changes:
-        raise ValidationError("Nothing to change: give at least one of title, text, logbooks, tags.")
+    charts = _chart_requests(arguments)
+    if not changes and not charts:
+        raise ValidationError("Nothing to change: give at least one of title, text, logbooks, tags, charts.")
     for key in ("logbooks", "tags"):
         if key in changes and not isinstance(changes[key], list):
             raise ValidationError(f"{key} must be a list of strings.")
+    attachments, markdown, attached = await _logbook_charts(charts, ctx)
+    if attachments:
+        changes.update(attachments=attachments, append_text=markdown)
     entry = await ctx.history_service.update_logbook_entry(entry_id, **changes)
-    return dataclasses.asdict(entry)
+    return _entry_payload(entry, attached)
+
+
+def _entry_payload(entry: Any, attached: list[dict[str, str]]) -> dict[str, Any]:
+    payload = dataclasses.asdict(entry)
+    if attached:
+        payload["charts_attached"] = attached
+    return payload
 
 
 async def _describe_create(arguments: dict[str, Any], ctx: AppContext) -> str:
@@ -339,7 +454,7 @@ async def _describe_create(arguments: dict[str, Any], ctx: AppContext) -> str:
     return (
         f"Post a NEW entry to the {logbooks} logbook{tags}, under your name: "
         f"title {arguments.get('title')!r}, text {arguments.get('text')!r}."
-    )
+    ) + _describe_charts(_chart_requests(arguments))
 
 
 async def _describe_update(arguments: dict[str, Any], ctx: AppContext) -> str:
@@ -349,7 +464,11 @@ async def _describe_update(arguments: dict[str, Any], ctx: AppContext) -> str:
     else:
         await ctx.history_service.check_logbook_write(None)
     parts = [f"{k} → {arguments[k]!r}" for k in ("title", "text", "logbooks", "tags") if arguments.get(k) is not None]
-    return f"Change logbook entry {arguments.get('entry_id')} under your name (the old version is kept as history): " + "; ".join(parts) + "."
+    charts = _chart_requests(arguments)
+    if charts:
+        parts.append("add the charts below after the text")
+    return (f"Change logbook entry {arguments.get('entry_id')} under your name (the old version is kept as history): "
+            + "; ".join(parts) + "." + _describe_charts(charts))
 
 
 async def _create_logbook_entry(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
@@ -363,8 +482,13 @@ async def _create_logbook_entry(arguments: dict[str, Any], ctx: AppContext) -> d
     if not logbooks or not isinstance(logbooks, list):
         raise ValidationError("logbooks cannot be empty and must be a list of strings.")
 
-    entry = await ctx.history_service.create_logbook_entry(title, text, logbooks, tags=arguments.get("tags"))
-    return dataclasses.asdict(entry)
+    attachments, markdown, attached = await _logbook_charts(_chart_requests(arguments), ctx)
+    if markdown:
+        text = f"{text.rstrip()}\n\n{markdown}"
+    entry = await ctx.history_service.create_logbook_entry(
+        title, text, logbooks, tags=arguments.get("tags"), attachments=attachments or None
+    )
+    return _entry_payload(entry, attached)
 
 
 TOOLS = [
@@ -410,7 +534,9 @@ TOOLS = [
             "only when the user explicitly asks to log/record/note something - never to read, list or search "
             "the logbook, never as a test, never as a side effect of an unrelated question. To change an "
             "existing entry use update_logbook_entry instead. Tag with 'alarm' or 'maintenance' if relevant "
-            "so it surfaces in get_alarm_history/get_maintenance_history later."
+            "so it surfaces in get_alarm_history/get_maintenance_history later. To include charts of archived "
+            "PVs (e.g. one shown in the chat with plot_pv_history), pass them in charts: ARGUS attaches them "
+            "as images."
         ),
         input_schema=_CREATE_LOGBOOK_ENTRY_SCHEMA,
         handler=_create_logbook_entry,
@@ -433,8 +559,9 @@ TOOLS = [
         description=(
             "WRITES: changes an EXISTING logbook entry (title, text, logbooks or tags), under the user's own "
             "name; Olog keeps the previous version as history. Use it only when the user explicitly asks to "
-            "correct or amend an entry. Read the entry first with get_logbook_entry; text replaces the whole "
-            "text, so to add something send the old text plus the addition. Never use it to read."
+            "correct or amend an entry, or to add charts to it (charts: attached as images, after the text). "
+            "Read the entry first with get_logbook_entry; text replaces the whole text, so to add something "
+            "send the old text plus the addition. Never use it to read."
         ),
         input_schema=_UPDATE_LOGBOOK_ENTRY_SCHEMA,
         handler=_update_logbook_entry,
