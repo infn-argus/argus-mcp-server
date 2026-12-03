@@ -215,17 +215,20 @@ def confirmation_card(tool: str, action: str, code: str, ttl_seconds: int) -> Em
     """The confirmation shown to the person: what will happen, and the code to type back to confirm it.
     A ui:// page, so the chat renders it and the model never reads it."""
     minutes = max(1, ttl_seconds // 60)
+    # LibreChat shows a card placed in the answer at a fixed 150 px (it ignores ui-size-change there):
+    # the code and how to use it come first, the action below - the card scrolls for the rest.
     page = f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Confirm {html.escape(tool)}</title>
 <style>body{{margin:0;font-family:system-ui,sans-serif;background:#fff8e6;color:#222}}
-.c{{padding:14px 18px;border-left:5px solid #e0a000}}h1{{font-size:15px;margin:0 0 8px}}
-.a{{font-size:14px;line-height:1.4;margin:0 0 12px;white-space:pre-wrap}}
-.k{{font:600 28px ui-monospace,monospace;letter-spacing:6px;margin:4px 0 8px}}.n{{font-size:13px;color:#555}}</style></head>
-<body><div class="c"><h1>ARGUS asks you to confirm a change</h1>
+.c{{padding:10px 16px;border-left:5px solid #e0a000}}
+.t{{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin:0 0 4px}}
+.k{{font:700 26px ui-monospace,monospace;letter-spacing:5px}}.h{{font-size:14px;font-weight:600}}
+.n{{font-size:12px;color:#555;margin:0 0 8px}}.a{{font-size:13px;line-height:1.35;margin:0;white-space:pre-wrap}}</style></head>
+<body><div class="c">
+<div class="t"><span class="h">To confirm, reply with this code:</span>
+<span class="k" data-confirmation-code="{code}">{code[:3]} {code[3:]}</span></div>
+<p class="n">ARGUS asks you to confirm the change below. To cancel, just don't send the code. It is valid for {minutes} minutes, only for this exact change.</p>
 <p class="a">{html.escape(action)}</p>
-<div class="n">To confirm, reply in the chat with this code:</div>
-<div class="k" data-confirmation-code="{code}">{code[:3]} {code[3:]}</div>
-<div class="n">To cancel, just don't send it. The code is valid for {minutes} minutes and only for this exact change.</div>
 </div><script>
 function size(){{try{{parent.postMessage({{type:"ui-size-change",payload:{{height:document.body.scrollHeight,width:document.body.scrollWidth}}}},"*")}}catch(e){{}}}}
 size();window.addEventListener("resize",size);
