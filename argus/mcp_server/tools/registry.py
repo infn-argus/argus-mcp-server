@@ -8,15 +8,17 @@ takes care of JSON encoding, exceptions, and request-id/logging scope.
 
 from __future__ import annotations
 
+import html
 import json
 import math
+import uuid
 import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 import structlog
-from mcp.types import EmbeddedResource, TextContent, Tool
+from mcp.types import EmbeddedResource, TextContent, TextResourceContents, Tool
 
 from argus.core.context import AppContext
 from argus.core.errors import ArgusError
@@ -37,6 +39,19 @@ _CONFIRM_PROPERTY = {
     "type": "string",
     "description": "Only on the second call, after the user explicitly confirmed the preview: the "
     "confirmation_id the first call returned.",
+}
+# For clients that asked for confirmation (X-Argus-Confirm-Writes): the code is shown to the person
+# only, in a confirmation card, and the model gets it only from their reply (confirmation.py).
+_CODE_NOTE = (
+    " This tool WRITES. It runs in two steps: call it first WITHOUT confirmation_id - nothing is changed: "
+    "the user is shown the action and a 6-digit confirmation code, which you cannot see. Ask them to reply "
+    "with the code to confirm. Only when their reply contains a code, call it again with exactly the same "
+    "arguments plus confirmation_id = that code. Never invent or guess a code, and never call it to read "
+    "anything."
+)
+_CODE_PROPERTY = {
+    "type": "string",
+    "description": "Only on the second call: the 6-digit code the user typed in their reply.",
 }
 
 
@@ -72,8 +87,9 @@ class ToolDefinition:
         if not self.needs_confirmation(confirm_writes):
             return Tool(name=self.name, description=self.description, inputSchema=self.input_schema)
         schema = dict(self.input_schema)
-        schema["properties"] = {**schema.get("properties", {}), CONFIRMATION_ARG: _CONFIRM_PROPERTY}
-        return Tool(name=self.name, description=self.description + _CONFIRM_NOTE, inputSchema=schema)
+        prop, note = (_CODE_PROPERTY, _CODE_NOTE) if confirm_writes else (_CONFIRM_PROPERTY, _CONFIRM_NOTE)
+        schema["properties"] = {**schema.get("properties", {}), CONFIRMATION_ARG: prop}
+        return Tool(name=self.name, description=self.description + note, inputSchema=schema)
 
     async def preview(self, arguments: dict[str, Any], ctx: AppContext) -> str:
         if self.describe is None:
@@ -120,7 +136,7 @@ class ToolRegistry:
                 if tool.needs_confirmation(writes_need_confirmation()):
                     gate = await self._confirmation_gate(tool, arguments, ctx, correlation)
                     if gate is not None:
-                        return [gate]
+                        return gate
                     arguments = {k: v for k, v in arguments.items() if k != CONFIRMATION_ARG}
                 result = await tool.handler(arguments, ctx)
                 # Extra MCP content (e.g. a ui:// chart page) rides after the JSON,
@@ -142,16 +158,37 @@ class ToolRegistry:
 
     async def _confirmation_gate(
         self, tool: ToolDefinition, arguments: dict[str, Any], ctx: AppContext, correlation: dict[str, str] | None
-    ) -> TextContent | None:
+    ) -> list[TextContent | EmbeddedResource] | None:
         """None when this call carries a valid confirmation; otherwise the response that stands in for it."""
         caller = caller_key(current_caller_token(), correlation)
         confirmation_id = arguments.get(CONFIRMATION_ARG)
         call_args = {k: v for k, v in arguments.items() if k != CONFIRMATION_ARG}
-        if not confirmation_id:
+        if confirmation_id in (None, ""):
             action = await tool.preview(call_args, ctx)  # may raise: nothing to confirm then
-            issued = self.confirmations.issue(tool.name, call_args, caller)
-            logger.info("write_confirmation_requested")
-            return _json_response(
+            # A client that asked for confirmation shows cards (LibreChat): the code goes to the person.
+            person_only = writes_need_confirmation()
+            issued = self.confirmations.issue(tool.name, call_args, caller, code=person_only)
+            logger.info("write_confirmation_requested", person_only=person_only)
+            if person_only:
+                return [
+                    _json_response({
+                        "status": "confirmation_required",
+                        "action": action,
+                        "tool": tool.name,
+                        "arguments": call_args,
+                        "expires_in_seconds": int(self.confirmations.ttl),
+                        "next_step": (
+                            "Nothing has been changed. The user is shown a confirmation card with this action "
+                            "and a 6-digit code; you cannot see the code. Place the card's UI resource marker "
+                            "in your reply, say in plain words what will happen, and ask the user to reply with "
+                            "the code to confirm (or to ignore it to cancel). Then stop and wait for their "
+                            f"reply. Only if it contains a code, call {tool.name} again with exactly the same "
+                            f"arguments plus {CONFIRMATION_ARG} = that code. Never invent or guess a code."
+                        ),
+                    }),
+                    confirmation_card(tool.name, action, issued, int(self.confirmations.ttl)),
+                ]
+            return [_json_response(
                 {
                     "status": "confirmation_required",
                     "action": action,
@@ -165,13 +202,38 @@ class ToolRegistry:
                         f"arguments plus {CONFIRMATION_ARG}=\"{issued}\"."
                     ),
                 }
-            )
+            )]
         problem = self.confirmations.redeem(str(confirmation_id), tool.name, call_args, caller)
         if problem is not None:
             logger.warning("write_confirmation_rejected", reason=problem)
-            return _error_response("confirmation_invalid", problem)
+            return [_error_response("confirmation_invalid", problem)]
         logger.info("write_confirmed")
         return None
+
+
+def confirmation_card(tool: str, action: str, code: str, ttl_seconds: int) -> EmbeddedResource:
+    """The confirmation shown to the person: what will happen, and the code to type back to confirm it.
+    A ui:// page, so the chat renders it and the model never reads it."""
+    minutes = max(1, ttl_seconds // 60)
+    page = f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Confirm {html.escape(tool)}</title>
+<style>body{{margin:0;font-family:system-ui,sans-serif;background:#fff8e6;color:#222}}
+.c{{padding:14px 18px;border-left:5px solid #e0a000}}h1{{font-size:15px;margin:0 0 8px}}
+.a{{font-size:14px;line-height:1.4;margin:0 0 12px;white-space:pre-wrap}}
+.k{{font:600 28px ui-monospace,monospace;letter-spacing:6px;margin:4px 0 8px}}.n{{font-size:13px;color:#555}}</style></head>
+<body><div class="c"><h1>ARGUS asks you to confirm a change</h1>
+<p class="a">{html.escape(action)}</p>
+<div class="n">To confirm, reply in the chat with this code:</div>
+<div class="k" data-confirmation-code="{code}">{code[:3]} {code[3:]}</div>
+<div class="n">To cancel, just don't send it. The code is valid for {minutes} minutes and only for this exact change.</div>
+</div><script>
+function size(){{try{{parent.postMessage({{type:"ui-size-change",payload:{{height:document.body.scrollHeight,width:document.body.scrollWidth}}}},"*")}}catch(e){{}}}}
+size();window.addEventListener("resize",size);
+</script></body></html>"""
+    return EmbeddedResource(
+        type="resource",
+        resource=TextResourceContents(uri=f"ui://argus/confirm/{uuid.uuid4().hex}", mimeType="text/html", text=page),
+    )
 
 
 def _json_response(payload: dict[str, Any]) -> TextContent:

@@ -82,18 +82,38 @@ class LogbookProvider:
 
     async def resolve_logbooks(self, names: list[str], *, timeout: float = 5.0) -> list[str]:
         """The logbook names as Olog spells them ('Operations' -> 'operations'); an unknown one is refused
-        here, with the valid names, before anything is sent. Unchanged when Olog's list can't be read."""
+        here, with the valid names, before anything is sent. Unchanged when Olog's list can't be read.
+
+        A name spelled exactly as a logbook is that logbook. Otherwise case is ignored - unless that
+        fits several logbooks: BTF has both "TEST" and "test", and "Test" must not pick one silently."""
         known = await self.list_logbooks(timeout=timeout)
         if not known:
             return list(names)
-        by_lower = {k.lower(): k for k in known}
-        unknown = [n for n in names if n.strip().lower() not in by_lower]
+        resolved, unknown, ambiguous = [], [], []
+        for name in names:
+            wanted = name.strip()
+            if wanted in known:
+                resolved.append(wanted)
+                continue
+            matches = [k for k in known if k.lower() == wanted.lower()]
+            if len(matches) == 1:
+                resolved.append(matches[0])
+            elif matches:
+                ambiguous.append((name, matches))
+            else:
+                unknown.append(name)
         if unknown:
             raise LogbookRefusedError(
                 f"No logbook named {', '.join(repr(n) for n in unknown)} here. The logbooks are: "
                 f"{', '.join(known)}. Ask the user which one if it is not clear."
             )
-        return list(dict.fromkeys(by_lower[n.strip().lower()] for n in names))
+        if ambiguous:
+            name, matches = ambiguous[0]
+            raise LogbookRefusedError(
+                f"{name!r} could be any of the logbooks {', '.join(repr(m) for m in matches)}, which differ only "
+                "in case. Ask the user which one, and use that name exactly as written."
+            )
+        return list(dict.fromkeys(resolved))
 
     async def _refusal(self, exc: httpx.HTTPStatusError, action: str, timeout: float) -> LogbookRefusedError:
         """Olog's own reason for refusing, with the valid logbook names when a name was the problem."""

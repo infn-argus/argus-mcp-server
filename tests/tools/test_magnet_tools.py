@@ -8,6 +8,8 @@ import httpx
 import pytest
 import respx
 
+from tests.confirm import payload
+
 from argus.config.settings import ArchiverSettings, SaveRestoreSettings
 from argus.core.context import AppContext
 from argus.core.request_context import confirm_writes_scope
@@ -48,7 +50,7 @@ def _ctx(app_context: AppContext, supplies: Supplies) -> AppContext:
 
 
 def _payload(response) -> dict:
-    return json.loads(response[0].text)
+    return payload(response)
 
 
 def _tree(configs: list[dict] | None = None, snapshots: list[dict] | None = None) -> None:
