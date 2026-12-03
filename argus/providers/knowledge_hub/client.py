@@ -226,6 +226,19 @@ class KnowledgeHubClient:
         timeout: float | None = None,
     ) -> Any:
         """Call one hub tool and return its result, JSON-decoded when it is JSON (every hub tool's is)."""
+        payload, _ = await self.call_tool_parts(name, arguments, workspace=workspace, timeout=timeout)
+        return payload
+
+    async def call_tool_parts(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        workspace: str | None = None,
+        timeout: float | None = None,
+    ) -> tuple[Any, list[dict[str, Any]]]:
+        """call_tool's result, and the content parts beside its text (a ui:// page a chat shows the person,
+        such as where_is's floor plan), as the hub sent them."""
         args = dict(arguments or {})
         if workspace:
             args["workspace"] = workspace
@@ -236,10 +249,11 @@ class KnowledgeHubClient:
         if result.get("isError"):
             where = f" in workspace {workspace!r}" if workspace else ""
             raise KnowledgeHubQueryError(f"Knowledge Hub tool {name}{where} failed: {text}")
+        parts = [p for p in result.get("content") or [] if isinstance(p, dict) and p.get("type") != "text"]
         try:
-            return json.loads(text)
+            return json.loads(text), parts
         except ValueError:
-            return text
+            return text, parts
 
     async def _fetch_workspaces(self) -> list[HubWorkspace]:
         payload = await self.call_tool("list_workspaces")

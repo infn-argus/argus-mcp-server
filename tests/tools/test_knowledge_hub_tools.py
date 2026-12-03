@@ -63,7 +63,7 @@ def test_the_registry_exposes_the_same_tool_names_plus_the_workspace_listing(mon
         monkeypatch.setenv(key, value)
     hub = {t.name: t for t in build_registry(_hub_settings()).list_tools()}
 
-    assert set(hub) - set(legacy) == {"list_knowledge_hub_workspaces"}
+    assert set(hub) - set(legacy) == {"list_knowledge_hub_workspaces", "where_is"}
     assert "repo" in legacy["list_beamline_devices"].inputSchema["properties"]
     assert "workspace" in hub["list_beamline_devices"].inputSchema["properties"]
     assert "repo" not in hub["list_beamline_devices"].inputSchema["properties"]
@@ -107,3 +107,35 @@ async def test_list_beamline_devices_answers_from_the_hub_with_links_and_workspa
     listed = json.loads((await build_registry(settings).dispatch("list_knowledge_hub_workspaces", {}, ctx))[0].text)
     assert listed["workspaces"] == [{"id": "btf", "name": "BTF", "shared": False}]
     assert listed["restricted_to"] == ["btf"]
+
+
+@respx.mock
+async def test_where_is_passes_on_the_hubs_floor_plan_page(hub_env):
+    from tests.providers.knowledge_hub.fake_hub import WithParts
+
+    page = {"type": "resource", "resource": {"uri": "ui://argus-hub/floor-plan/abc", "mimeType": "text/html",
+                                             "text": "<!doctype html><p>plan</p>"}}
+    other = {"type": "image", "data": "AAAA", "mimeType": "image/png"}
+
+    def where_is(args, ws):
+        if ws == "btf-catalogue" or args["uid_or_key"] == "nowhere":
+            return {"found": False, "looked_for": args["uid_or_key"]}
+        return WithParts({"found": True, "key": "QUATM002", "in": [], "floor_plan": {"plan": "BTF hall"},
+                          "show_on_plan": "/floor-plan?show=u1"}, [page, other])
+
+    hub = FakeHub({"where_is": where_is}, workspaces=["btf-catalogue", "btf"])
+    respx.post(URL).mock(side_effect=hub)
+    settings = _hub_settings()
+    ctx = AppContext.build(settings)
+    registry = build_registry(settings)
+
+    response = await registry.dispatch("where_is", {"uid_or_key": "QUATM002", "relative_to": "QUATM003"}, ctx)
+    payload = json.loads(response[0].text)
+    assert payload["workspace"] == "btf" and payload["floor_plan"] == {"plan": "BTF hall"}
+    assert "shown to the person" in payload["floor_plan_page"]
+    assert [str(r.resource.uri) for r in response[1:]] == ["ui://argus-hub/floor-plan/abc"], "only the ui:// page"
+    assert response[1].resource.text == page["resource"]["text"]
+    assert hub.tool_calls("where_is")[-1]["arguments"] == {"uid_or_key": "QUATM002", "relative_to": "QUATM003"}
+
+    missing = await registry.dispatch("where_is", {"uid_or_key": "nowhere"}, ctx)
+    assert json.loads(missing[0].text)["found"] is False and len(missing) == 1

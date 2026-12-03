@@ -27,6 +27,14 @@ class ToolFailure(Exception):
     pass
 
 
+class WithParts:
+    """A tool result with content parts beside its JSON text, as where_is's floor-plan page."""
+
+    def __init__(self, payload: Any, parts: list[dict[str, Any]]) -> None:
+        self.payload = payload
+        self.parts = parts
+
+
 class FakeHub:
     def __init__(
         self,
@@ -87,7 +95,11 @@ class FakeHub:
                 payload = self.tools[name](arguments, workspace)
             except ToolFailure as exc:
                 return self._error_result(request_id, str(exc))
-        return self._answer(request_id, {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False})
+        parts: list[dict[str, Any]] = []
+        if isinstance(payload, WithParts):
+            payload, parts = payload.payload, payload.parts
+        content = [{"type": "text", "text": json.dumps(payload)}, *parts]
+        return self._answer(request_id, {"content": content, "isError": False})
 
     def _error_result(self, request_id: Any, text: str) -> httpx.Response:
         return self._answer(request_id, {"content": [{"type": "text", "text": text}], "isError": True})
