@@ -4,10 +4,13 @@ FROM python:3.12-slim
 WORKDIR /app
 
 # Install dependencies; then build matplotlib's font cache once here, rather
-# than on the first chart drawn in the pod
+# than on every pod start. The pod runs as a non-root user with no writable
+# home, so the cache lives in a fixed directory that any user can read.
+ENV MPLCONFIGDIR=/app/.matplotlib
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
-    && python -c "import matplotlib.font_manager"
+    && python -c "import matplotlib.font_manager" \
+    && chmod -R a+rwX /app/.matplotlib
 
 # Copy server source code
 COPY argus ./argus
