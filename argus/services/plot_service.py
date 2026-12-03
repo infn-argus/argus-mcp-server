@@ -340,8 +340,9 @@ def _page(title: str, traces: list[dict], layout: dict) -> str:
 #err{{padding:12px;color:#a00;display:none}}</style></head>
 <body><div id="p"></div><div id="err">The chart library could not load (no internet access from this browser?).</div>
 <script>
-function size(){{try{{parent.postMessage({{type:"ui-size-change",payload:{{height:document.body.scrollHeight,width:document.body.scrollWidth}}}},"*")}}catch(e){{}}}}
+function size(){{try{{parent.postMessage({{type:"ui-size-change",payload:{{height:Math.ceil(document.body.getBoundingClientRect().height)}}}},"*")}}catch(e){{}}}}
 if(window.Plotly){{Plotly.newPlot("p",{data},{lay},{{responsive:true,displaylogo:false}}).then(size);}}
 else{{document.getElementById("p").style.display="none";document.getElementById("err").style.display="block";}}
-size();window.addEventListener("resize",size);
+size();window.addEventListener("load",size);[100,400,1200,3000].forEach(function(t){{setTimeout(size,t)}});
+if(window.ResizeObserver){{new ResizeObserver(size).observe(document.body)}}
 </script></body></html>"""
