@@ -14,6 +14,7 @@ configured account (LOGBOOK_USERNAME/LOGBOOK_PASSWORD), if any, is used.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 from typing import ClassVar
@@ -32,7 +33,7 @@ from argus.providers.logbook.exceptions import (
     LogbookUnavailableError,
     LogbookUnconfiguredError,
 )
-from argus.providers.logbook.models import LogbookEntry
+from argus.providers.logbook.models import LogbookAttachment, LogbookEntry
 
 
 class LogbookProvider:
@@ -201,8 +202,17 @@ class LogbookProvider:
             raise LogbookQueryError(f"Unexpected logbook response shape: {exc}") from exc
 
     async def create_entry(
-        self, title: str, text: str, logbooks: list[str], tags: list[str] | None = None, *, timeout: float = 5.0
+        self,
+        title: str,
+        text: str,
+        logbooks: list[str],
+        tags: list[str] | None = None,
+        *,
+        attachments: list[LogbookAttachment] | None = None,
+        timeout: float = 5.0,
     ) -> LogbookEntry:
+        """Post a new entry; with attachments, entry and files go in one multipart request,
+        so the entry never exists without them."""
         self._require_configured()
         self.require_writer()
         logbooks = await self.resolve_logbooks(logbooks, timeout=timeout)
@@ -214,8 +224,12 @@ class LogbookProvider:
         }
         url = f"{self._settings.base_url}/Olog/logs"
         try:
-            async with self._client(timeout) as client:
-                resp = await client.put(url, json=body)
+            async with self._client(_upload_timeout(timeout, attachments)) as client:
+                if attachments:
+                    body["attachments"] = [_attachment_meta(a) for a in attachments]
+                    resp = await client.put(f"{url}/multipart", files=_multipart(body, attachments))
+                else:
+                    resp = await client.put(url, json=body)
                 resp.raise_for_status()
                 payload = resp.json()
         except httpx.TimeoutException as exc:
@@ -261,6 +275,8 @@ class LogbookProvider:
         text: str | None = None,
         logbooks: list[str] | None = None,
         tags: list[str] | None = None,
+        attachments: list[LogbookAttachment] | None = None,
+        append_text: str | None = None,
         timeout: float = 5.0,
     ) -> LogbookEntry:
         """Change an existing entry. Olog keeps the previous version as history.
@@ -270,6 +286,12 @@ class LogbookProvider:
         attachments, properties and anything else ARGUS doesn't model are sent
         back untouched. Olog checks that the caller may write to every logbook
         involved, so with a forwarded user token this is that person's edit.
+
+        New attachments are added to the ones the entry has, in the same
+        update (POST /Olog/logs/multipart: the record lists old and new
+        attachments, and a file part comes with each new one). `append_text`
+        is added after the text - the new one, or else the stored Markdown
+        (Olog's "source"; "description" is only its plain-text rendering).
         """
         self._require_configured()
         self.require_writer()
@@ -281,6 +303,9 @@ class LogbookProvider:
                 record = await self._get_raw(client, olog_id)
                 if title is not None:
                     record["title"] = title
+                if append_text:
+                    current = text if text is not None else (record.get("source") or record.get("description") or "")
+                    text = f"{current.rstrip()}\n\n{append_text}" if current.strip() else append_text
                 if text is not None:
                     record["description"] = text
                     if "source" in record:
@@ -289,7 +314,14 @@ class LogbookProvider:
                     record["logbooks"] = [{"name": lb} for lb in logbooks]
                 if tags is not None:
                     record["tags"] = [{"name": t} for t in tags]
-                resp = await client.post(f"{self._settings.base_url}/Olog/logs/{olog_id}", json=record)
+                if attachments:
+                    record["attachments"] = [*(record.get("attachments") or []),
+                                             *(_attachment_meta(a) for a in attachments)]
+                    resp = await client.post(f"{self._settings.base_url}/Olog/logs/multipart",
+                                             files=_multipart(record, attachments),
+                                             timeout=_upload_timeout(timeout, attachments))
+                else:
+                    resp = await client.post(f"{self._settings.base_url}/Olog/logs/{olog_id}", json=record)
                 resp.raise_for_status()
                 payload = resp.json()
         except httpx.TimeoutException as exc:
@@ -324,14 +356,41 @@ def _olog_timestamp(when: datetime) -> str:
     return utc.strftime("%Y-%m-%d %H:%M:%S.") + f"{utc.microsecond // 1000:03d}"
 
 
+def _attachment_meta(attachment: LogbookAttachment) -> dict[str, str]:
+    # Olog pairs each file part with this record by filename, and stores it under this id.
+    return {"id": attachment.id, "filename": attachment.filename, "fileMetadataDescription": attachment.mime_type}
+
+
+def _multipart(record: dict, attachments: list[LogbookAttachment]) -> list[tuple[str, tuple]]:
+    """Olog's multipart form: the record as a JSON part "logEntry", then one "files" part per file."""
+    names = [a.filename for a in attachments]
+    if len(set(names)) != len(names):
+        raise LogbookQueryError(f"Attachment file names must differ (Olog matches files by name): {names}")
+    return [
+        ("logEntry", (None, json.dumps(record), "application/json")),
+        *(("files", (a.filename, a.content, a.mime_type)) for a in attachments),
+    ]
+
+
+def _upload_timeout(timeout: float, attachments: list[LogbookAttachment] | None) -> float:
+    """Files take longer than a JSON record: at least 30 s when there are any."""
+    return max(timeout, 30.0) if attachments else timeout
+
+
 def _to_entry(payload: dict) -> LogbookEntry:
     created = payload.get("createdDate")
     return LogbookEntry(
         id=str(payload.get("id", "")),
         title=payload.get("title", ""),
-        text=payload.get("description", ""),
+        # The Markdown as written ("source"), not Olog's plain-text rendering of it
+        # ("description"): sent back on an edit, it keeps formatting and images.
+        text=payload.get("source") or payload.get("description", ""),
         logbooks=[lb.get("name") for lb in payload.get("logbooks", [])],
         tags=[t.get("name") for t in payload.get("tags", [])],
         created_at=datetime.fromtimestamp(created / 1000) if isinstance(created, (int, float)) else None,
         author=payload.get("owner"),
+        attachments=[
+            {"id": a.get("id", ""), "filename": a.get("filename", ""), "mime_type": a.get("fileMetadataDescription", "")}
+            for a in payload.get("attachments") or [] if isinstance(a, dict)
+        ],
     )

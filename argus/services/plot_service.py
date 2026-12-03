@@ -24,7 +24,7 @@ import html
 import json
 import math
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -61,6 +61,11 @@ class PlotResult:
     summary: dict[str, Any]
     html: str
     uri: str
+    # The figure the page draws, kept to draw it again as a static image
+    # (chart_image.render_png) - e.g. to attach to a logbook entry.
+    heading: str = ""
+    traces: list[dict] = field(default_factory=list)
+    layout: dict = field(default_factory=dict)
 
 
 def _to_series(series: ArchiverSeries) -> _Series:
@@ -112,6 +117,20 @@ def _label(s: _Series) -> str:
     return f"{s.pv} [{s.units}]" if s.units else s.pv
 
 
+def validate(pvs: Any, kind: Any, start: datetime, end: datetime) -> None:
+    """Refuse a chart that can't be drawn, before any data is fetched."""
+    if kind not in KINDS:
+        raise ValidationError(f"kind must be one of {', '.join(KINDS)}.")
+    if not isinstance(pvs, list) or not pvs or len(pvs) > MAX_PVS or not all(
+        isinstance(p, str) and p.strip() for p in pvs
+    ):
+        raise ValidationError(f"pvs must be a list of 1 to {MAX_PVS} PV names.")
+    if kind in ("difference", "scatter") and len(pvs) != 2:
+        raise ValidationError(f"kind '{kind}' needs exactly 2 PVs (A and B).")
+    if start >= end:
+        raise ValidationError("start must be before end.")
+
+
 class PlotService:
     def __init__(self, archiver: ArchiverApplianceProvider) -> None:
         self._archiver = archiver
@@ -126,14 +145,7 @@ class PlotService:
         bins: int = 50,
         title: str | None = None,
     ) -> PlotResult:
-        if kind not in KINDS:
-            raise ValidationError(f"kind must be one of {', '.join(KINDS)}.")
-        if not pvs or len(pvs) > MAX_PVS or not all(isinstance(p, str) and p.strip() for p in pvs):
-            raise ValidationError(f"pvs must be a list of 1 to {MAX_PVS} PV names.")
-        if kind in ("difference", "scatter") and len(pvs) != 2:
-            raise ValidationError(f"kind '{kind}' needs exactly 2 PVs (A and B).")
-        if start >= end:
-            raise ValidationError("start must be before end.")
+        validate(pvs, kind, start, end)
 
         fetched = await asyncio.gather(
             *(self._archiver.get_data(pv, start, end, max_points=FETCH_POINTS) for pv in pvs)
@@ -166,7 +178,8 @@ class PlotService:
             )
         heading = title or f"{kind}: {', '.join(pvs)}"
         uri = f"ui://argus/plot/{uuid.uuid4().hex}"
-        return PlotResult(summary=summary, html=_page(heading, traces, layout), uri=uri)
+        return PlotResult(summary=summary, html=_page(heading, traces, layout), uri=uri,
+                          heading=heading, traces=traces, layout=layout)
 
     # --- one builder per kind: (traces, layout, numbers) ---------------------
 

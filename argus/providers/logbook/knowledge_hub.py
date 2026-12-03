@@ -41,7 +41,7 @@ from argus.providers.logbook.exceptions import (
     LogbookUnconfiguredError,
 )
 from argus.providers.logbook.logbook import LogbookProvider
-from argus.providers.logbook.models import LogbookEntry
+from argus.providers.logbook.models import LogbookAttachment, LogbookEntry
 
 LOGBOOK_DOCUMENT_TYPE = "Logbook Entry"
 _MAX_FETCHED_PER_WORKSPACE = 60
@@ -122,13 +122,22 @@ class KnowledgeHubLogbookProvider:
         return [e for e in fetched if e is not None]
 
     async def create_entry(
-        self, title: str, text: str, logbooks: list[str], tags: list[str] | None = None, *, timeout: float = 5.0
+        self,
+        title: str,
+        text: str,
+        logbooks: list[str],
+        tags: list[str] | None = None,
+        *,
+        attachments: list[LogbookAttachment] | None = None,
+        timeout: float = 5.0,
     ) -> LogbookEntry:
         if self._writer is None or not self._writer.is_configured():
             raise LogbookUnconfiguredError(
                 "The Knowledge Hub is read-only; posting a logbook entry needs Olog (set LOGBOOK_BASE_URL)."
             )
-        return await self._writer.create_entry(title, text, logbooks, tags=tags, timeout=timeout)
+        return await self._writer.create_entry(
+            title, text, logbooks, tags=tags, attachments=attachments, timeout=timeout
+        )
 
     def _olog(self) -> LogbookProvider:
         if self._writer is None or not self._writer.is_configured():

@@ -74,9 +74,9 @@ input schemas, enforced by
 | `get_history` | Historical trend of a PV (Archiver Appliance), down-sampled by the archiver to at most `max_points` time bins (mean/min/max/count) - chart-ready for any range; `compare_with` adds PVs, and `viewer_url` opens them all in the archiver's own viewer |
 | `plot_pv_history` | Charts of archived PVs computed and drawn by ARGUS - trend, difference (A-B), scatter (correlation, fit), histogram (percentiles), fft (dominant periods) - shown inline in the chat as an interactive page (MCP `ui://` resource), with the numbers behind it |
 | `get_alarm_history` | Recent alarm-tagged logbook entries for a device |
-| `create_logbook_entry` | Post a new entry to the operations logbook (as the signed-in user, when their token is forwarded) |
+| `create_logbook_entry` | Post a new entry to the operations logbook (as the signed-in user, when their token is forwarded); `charts` attaches charts of archived PVs, drawn by ARGUS as PNG and shown in the entry |
 | `get_logbook_entry` | Read one logbook entry straight from Olog, by id or hub code (`OLOG-SPARC-1234`) |
-| `update_logbook_entry` | Change an existing logbook entry (as the signed-in user); Olog keeps the old version |
+| `update_logbook_entry` | Change an existing logbook entry (as the signed-in user), or add charts to it; Olog keeps the old version |
 | `get_logs` | Search historical application/IOC logs (Elasticsearch) |
 | `list_iocs` | List IOCs and their Kubernetes pod status |
 | `restart_ioc` | Restart an IOC's pod |
