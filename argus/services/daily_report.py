@@ -500,13 +500,15 @@ def _render_measurements(m: dict | None) -> list[str]:
         for k, v in sorted(m["best"].items()):
             lines.append(f"| {k} | {measurement_folders.fmt_headline(v)} | {v.get('hms')} |")
         lines.append("")
-    if m.get("series"):
+    # A study is a run of acquisitions on one screen; single ones are in the tables above and below.
+    studies = [s for s in m.get("series") or [] if s.get("count", 0) >= 2]
+    if studies:
         lines += ["| Study | Screen | From | To | Acquisitions |", "| --- | --- | --- | --- | --- |"]
-        for s in m["series"][:MAX_ROWS]:
+        for s in studies[:MAX_ROWS]:
             where = " ".join(x for x in (s.get("screen"), s.get("axis")) if x)
             lines.append(f"| {s['type']} | {where} | {s['from']} | {s['to']} | {s['count']} |")
-        if len(m["series"]) > MAX_ROWS:
-            lines.append(f"| ... | {len(m['series']) - MAX_ROWS} more | | | |")
+        if len(studies) > MAX_ROWS:
+            lines.append(f"| ... | {len(studies) - MAX_ROWS} more | | | |")
         lines.append("")
     if m.get("most_changed"):
         lines.append("Most changed between acquisitions: " +

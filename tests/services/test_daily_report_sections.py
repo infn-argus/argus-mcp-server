@@ -224,3 +224,20 @@ async def test_an_env_root_overrides_the_description(tmp_path, monkeypatch):
     config = {"beamline": "X", "measurements": {"root": "/nfs/data"}}
     facts = await DailyReport(_Archiver({}), _expand).facts(config, _resolution(config), START, END)
     assert facts["measurements"]["root"] == str(tmp_path)
+
+
+def test_klystron_loop_working_point_is_not_an_operator_change():
+    from argus.services.measurement_folders import diff_snapshots
+    a = {"KLOOP": {"KL2_WP": 0.2169, "KL2_WP_EN": 1, "KL2_SLOW_GAIN": 0.15}}
+    b = {"KLOOP": {"KL2_WP": 0.2189, "KL2_WP_EN": 0, "KL2_SLOW_GAIN": 0.15}}
+    assert [c["name"] for c in diff_snapshots(a, b)] == ["KL2_WP_EN"]
+
+
+def test_single_acquisitions_are_not_studies():
+    from argus.services.daily_report import _render_measurements
+    m = {"root": "/d", "day": "2026_11_03", "status": "ok", "counts": {"acquisitions": 3, "not_analysed": 0},
+         "series": [{"type": "Spot", "screen": "AC101", "axis": None, "from": "12:39:18", "to": "12:39:18", "count": 1},
+                    {"type": "Emittance", "screen": "UTL02", "axis": "X", "from": "17:37:49", "to": "19:05:51",
+                     "count": 12}]}
+    body = "\n".join(_render_measurements(m))
+    assert "| Emittance | UTL02 X | 17:37:49 | 19:05:51 | 12 |" in body and "| Spot | AC101 |" not in body

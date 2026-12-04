@@ -509,9 +509,10 @@ def _changed(a, b, rel=1e-4, abs_=1e-6):
 
 
 # Only what an operator sets: readbacks and monitors drift by themselves and would bury
-# the real changes (laser energy meters ALAS*/CPRLAS/SHGLAS/SLD*, loop error vectors).
+# the real changes (laser energy meters ALAS*/CPRLAS/SHGLAS/SLD*, loop error vectors, and the
+# klystron loops' working point KLn_WP, which autoset moves; KLn_WP_EN stays: a person sets it).
 ICP_SETTINGS = re.compile(r"^(CATLAS|EOSLAS|CMBLAS|PLAVOLT|PLASWT|DEFDIR|DEFPOW|CAMLIGHT)")
-KLOOP_MONITORS = re.compile(r"(CORR|ERR|ERROR)(_VEC|_AVG)?$")
+KLOOP_MONITORS = re.compile(r"((CORR|ERR|ERROR)(_VEC|_AVG)?|_WP)$")
 
 
 def diff_snapshots(s1, s2):
