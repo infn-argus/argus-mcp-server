@@ -196,6 +196,70 @@ def _strings(node: Any) -> list[str]:
     return [node] if isinstance(node, str) else []
 
 
+@dataclass(frozen=True)
+class Signal:
+    """One PV of the rf, timing and laser_shutters sections: what it is, and how it is read."""
+    section: str        # rf | timing | shutters | beam
+    item: str           # LLRF1, K1_REVERSE, evr:RF1, CATLAS01...
+    role: str           # rf_on, interlock, power_setpoint, reflected, delay, position...
+    pv: str
+    discrete: bool
+
+
+# Roles of rf.stations read change by change; the measured LLRF channels are read in bins.
+_RF_STATION_ROLES = ("rf_on", "interlock", "power_setpoint", "phase_setpoint")
+
+
+def signals(config: dict) -> list[Signal]:
+    """The PVs named by the description's rf, timing and laser_shutters sections (and
+    key_pvs.beam_on.shutter_open). Entries that are not well formed are skipped: the
+    description is edited by hand and one typo must not stop the report."""
+    out: list[Signal] = []
+
+    def add(section: str, item: Any, role: str, pv: Any, discrete: bool) -> None:
+        if isinstance(pv, str) and ":" in pv and not _is_pattern(pv) and "{" not in pv:
+            out.append(Signal(section, str(item), role, pv.strip(), discrete))
+
+    rf = config.get("rf") if isinstance(config.get("rf"), dict) else {}
+    for station, roles in (rf.get("stations") or {}).items():
+        if isinstance(roles, dict):
+            for role in _RF_STATION_ROLES:
+                add("rf", station, role, roles.get(role), True)
+    channels = rf.get("channels") if isinstance(rf.get("channels"), dict) else {}
+    by_name = {str(name): str(ch) for ch, name in channels.items()}
+    for name in rf.get("reflected") or []:
+        if str(name) in by_name:
+            add("rf", name, "reflected", f"{by_name[str(name)]}:amp_average_s", False)
+    for loop, roles in (rf.get("klystron_loops") or {}).items():
+        if isinstance(roles, dict):
+            add("rf", loop, "autoset", roles.get("autoset"), True)
+            add("rf", loop, "correction_avg", roles.get("correction_avg"), False)
+    for pv in rf.get("conditioning") or []:
+        add("rf", str(pv).split(":")[-2] if str(pv).count(":") >= 2 else pv, "conditioning", pv, True)
+
+    timing = config.get("timing") if isinstance(config.get("timing"), dict) else {}
+    for receiver, channels_ in timing.items():
+        if receiver == "checks" or not isinstance(channels_, dict):
+            continue
+        for name, roles in channels_.items():
+            if isinstance(roles, dict):
+                for role in ("delay", "width"):
+                    add("timing", f"{receiver}:{name}", role, roles.get(role), True)
+
+    shutters = config.get("laser_shutters") if isinstance(config.get("laser_shutters"), dict) else {}
+    for name, roles in (shutters.get("devices") or {}).items():
+        if isinstance(roles, dict):
+            add("shutters", name, "position", roles.get("position"), True)
+            add("shutters", name, "command", roles.get("command"), True)
+    auto = shutters.get("auto_close") if isinstance(shutters.get("auto_close"), dict) else {}
+    add("shutters", "auto_close", "moving", auto.get("moving"), True)
+
+    beam = (config.get("key_pvs") or {}).get("beam_on")
+    if isinstance(beam, dict):
+        add("beam", "beam_on", "shutter_open", beam.get("shutter_open"), True)
+    return out
+
+
 def resolve(config: dict, devices: list[Device]) -> Resolution:
     interfaces = config.get("interfaces") or {}
     naming = re.compile((config.get("naming") or {}).get("pattern") or r"^$")
@@ -237,6 +301,7 @@ def resolve(config: dict, devices: list[Device]) -> Resolution:
                                            fields={role: str(t).replace("{pv}", device.pv) for role, t in iface.items()}))
 
     named = [s for s in _strings({k: config.get(k) for k in ("key_pvs", "trips")}) if ":" in s and "{" not in s]
+    named += [s.pv for s in signals(config)]
     return Resolution(
         beamline=str(config.get("beamline") or ""),
         devices=resolved,
