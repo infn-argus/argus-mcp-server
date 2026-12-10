@@ -4,7 +4,8 @@ against their recent trend, and the issues those trends point to.
 Code measures, the model explains: every number comes from Prometheus or Loki; the
 chat model that asked for the report writes its narrative from these facts. Trends compare
 the current value with the average over `days` (Prometheus keeps about 10 days here), and
-forecasts extrapolate the last 3 days linearly (days until a disk or volume is full).
+forecasts extrapolate the last 3 days linearly (days until a disk or volume is full); a disk or volume
+with less than a day of history gets none, since its first hours (database init, an import) are no rate.
 """
 
 from __future__ import annotations
@@ -59,14 +60,17 @@ class InfraReportService:
             "node_mem_now": "1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes",
             "node_mem_then": f"1 - node_memory_MemAvailable_bytes offset {w} / node_memory_MemTotal_bytes offset {w}",
             "node_fs_used": f"1 - node_filesystem_avail_bytes{{{fs}}} / node_filesystem_size_bytes{{{fs}}}",
-            "node_fs_days": f"node_filesystem_avail_bytes{{{fs}}} / -deriv(node_filesystem_avail_bytes{{{fs}}}[3d]) / 86400",
+            "node_fs_days": f"node_filesystem_avail_bytes{{{fs}}} / -deriv(node_filesystem_avail_bytes{{{fs}}}[3d]) / 86400"
+                            f" and on (instance, mountpoint) node_filesystem_avail_bytes{{{fs}}} offset 1d",
             # Only conditions that mean trouble: distributions add informational ones (EtcdIsVoter...).
             "node_bad": 'kube_node_status_condition{condition=~"MemoryPressure|DiskPressure|PIDPressure|'
                         'NetworkUnavailable",status="true"} == 1 '
                         'or kube_node_status_condition{condition="Ready",status!="true"} == 1',
             "pvc_used": f"kubelet_volume_stats_used_bytes{{{sel}}}",
             "pvc_cap": f"kubelet_volume_stats_capacity_bytes{{{sel}}}",
-            "pvc_growth": f"deriv(kubelet_volume_stats_used_bytes{{{sel}}}[3d]) * 86400",
+            # `and ... offset 1d`: only volumes that existed a day ago (a new one's slope is its initial fill).
+            "pvc_growth": f"deriv(kubelet_volume_stats_used_bytes{{{sel}}}[3d]) * 86400"
+                          f" and on (namespace, persistentvolumeclaim) kubelet_volume_stats_used_bytes{{{sel}}} offset 1d",
             "ns_cpu_now": f'sum by (namespace) (rate(container_cpu_usage_seconds_total{{{sel},container!=""}}[10m]))',
             "ns_cpu_avg": f'sum by (namespace) (rate(container_cpu_usage_seconds_total{{{sel},container!=""}}[{w}]))',
             "ns_mem_now": f'sum by (namespace) (container_memory_working_set_bytes{{{sel},container!=""}})',
@@ -221,7 +225,7 @@ class InfraReportService:
             "nodes": nodes, "volumes": volumes[:MAX_ROWS * 2], "namespaces": spaces[:MAX_ROWS],
             "pods": {k: v[:MAX_ROWS] for k, v in pods.items()}, "alerts": alerts[:MAX_ROWS * 2], "logs": logs,
             "notes": "Trends compare now with the average over trend_days (log errors: the last 24 h with the "
-                     "24 h before); days_to_full extrapolates the last 3 days. Summarise the issues first, "
+                     "24 h before); days_to_full extrapolates the last 3 days, for volumes at least a day old. Summarise the issues first, "
                      "worst first, then what the trends show.",
         }
 
