@@ -153,6 +153,10 @@ set of the machine at once and are confirmed for every client. See
 `argus/mcp_server/confirmation.py` for what this does and doesn't
 guarantee.
 
+`set_pv` takes several writes at once (`writes: [{pv_name, value}, ...]`,
+up to 100): the user sees them all in one preview and confirms them with
+one code.
+
 ## Magnet sets
 
 A magnet settings file - the CSV the consoles' restore and pretune displays
