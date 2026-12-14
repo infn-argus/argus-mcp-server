@@ -186,3 +186,37 @@ def test_confirming_clients_are_told_to_ask_for_the_code():
     tools = {t.name: t for t in build_registry().list_tools(confirm_writes=True)}
     assert "6-digit confirmation code, which you cannot see" in tools["set_pv"].description
     assert "code the user typed" in tools["set_pv"].inputSchema["properties"]["confirmation_id"]["description"]
+
+
+async def test_several_pvs_are_confirmed_once_with_one_code(app_context: AppContext):
+    registry = build_registry()
+    cams = [f"LEL:SCN0{i}:CAM01:Acquire" for i in range(1, 8)]
+    args = {"writes": [{"pv_name": pv, "value": 1} for pv in cams]}
+    with confirm_writes_scope(True):
+        response = await registry.dispatch("set_pv", json.loads(json.dumps(args)), app_context)
+        cards = [r for r in response[1:] if str(getattr(getattr(r, "resource", None), "uri", "")).startswith("ui://argus/confirm/")]
+        assert len(cards) == 1
+        first = _payload(response)
+        assert first["status"] == "confirmation_required"
+        assert first["action"].startswith("Write 7 PVs") and all(pv in first["action"] for pv in cams)
+        assert not any(pv in app_context.epics_ca.values for pv in cams)
+
+        # Dropping one camera is a different set of writes: the code doesn't cover it.
+        fewer = {"writes": args["writes"][:-1], "confirmation_id": first["confirmation_id"]}
+        assert _payload(await registry.dispatch("set_pv", fewer, app_context))["code"] == "confirmation_invalid"
+
+        first = _payload(await registry.dispatch("set_pv", json.loads(json.dumps(args)), app_context))
+        done = _payload(
+            await registry.dispatch("set_pv", {**args, "confirmation_id": first["confirmation_id"]}, app_context)
+        )
+        assert done["status"] == "success"
+        assert all(app_context.epics_ca.values[pv] == 1 for pv in cams)
+
+
+async def test_set_pv_rejects_mixing_one_pv_and_writes(app_context: AppContext):
+    registry = build_registry()
+    bad = {"pv_name": "QF12:CURRENT", "value": 1, "writes": [{"pv_name": "X", "value": 1}]}
+    with confirm_writes_scope(True):
+        answer = _payload(await registry.dispatch("set_pv", bad, app_context))
+    assert answer["status"] == "error"
+    assert app_context.epics_ca.values["QF12:CURRENT"] == 4.2

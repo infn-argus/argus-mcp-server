@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from argus.core.context import AppContext
-from argus.core.errors import ValidationError
+from argus.core.errors import ArgusError, ValidationError
 from argus.mcp_server.tools.registry import ToolDefinition
 
 _PV_NAME_SCHEMA = {
@@ -65,18 +65,30 @@ _LEGACY_SET_PV_SCHEMA = {
     "required": ["pv_name", "pv_value"],
 }
 
+_MAX_WRITES = 100
+
 _SET_PV_SCHEMA = {
     "type": "object",
     "properties": {
         "pv_name": {
             "type": "string",
-            "description": "The name of the PV to set.",
+            "description": "The name of the PV to set (one PV; use writes for several).",
         },
         "value": {
             "description": "The new value to write to the PV.",
         },
+        "writes": {
+            "type": "array",
+            "maxItems": _MAX_WRITES,
+            "items": {
+                "type": "object",
+                "properties": {"pv_name": {"type": "string"}, "value": {}},
+                "required": ["pv_name", "value"],
+            },
+            "description": f"Several writes in one call (up to {_MAX_WRITES}), e.g. Acquire=1 on every camera. "
+            "Use this instead of one call per PV: the user confirms the whole set once.",
+        },
     },
-    "required": ["pv_name", "value"],
 }
 
 
@@ -160,7 +172,51 @@ async def _get_pv_value_legacy(arguments: dict[str, Any], ctx: AppContext) -> di
     return {"value": result.value}
 
 
+def _writes(arguments: dict[str, Any]) -> list[tuple[str, Any]]:
+    """The (pv_name, value) pairs of a multi-PV set_pv, validated."""
+    writes = arguments.get("writes")
+    if arguments.get("pv_name") or "value" in arguments:
+        raise ValidationError("Give either pv_name and value, or writes - not both.")
+    if not isinstance(writes, list) or not writes:
+        raise ValidationError("writes must be a non-empty list of {pv_name, value}.")
+    if len(writes) > _MAX_WRITES:
+        raise ValidationError(f"At most {_MAX_WRITES} writes per call.")
+    pairs: list[tuple[str, Any]] = []
+    for item in writes:
+        if not isinstance(item, dict) or not isinstance(item.get("pv_name"), str) or not item["pv_name"].strip():
+            raise ValidationError("Each write needs a pv_name string.")
+        if "value" not in item:
+            raise ValidationError(f"Missing value for {item['pv_name']}.")
+        pairs.append((item["pv_name"].strip(), item["value"]))
+    names = [n for n, _ in pairs]
+    if len(set(names)) != len(names):
+        raise ValidationError("A PV appears more than once in writes.")
+    return pairs
+
+
+async def _set_many(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
+    """Write each PV in order. One failure doesn't stop the others: the answer lists what was written and
+    what wasn't, so nothing is left unknown."""
+    written: dict[str, Any] = {}
+    failed: dict[str, str] = {}
+    for pv_name, value in _writes(arguments):
+        try:
+            result = await ctx.operations_service.set_pv(pv_name, value)
+            written[pv_name] = result.new_value
+        except ArgusError as exc:
+            failed[pv_name] = str(exc)
+    answer: dict[str, Any] = {"written": written}
+    if failed:
+        answer["failed"] = failed
+        answer["message"] = f"{len(written)} of {len(written) + len(failed)} writes done; {len(failed)} failed."
+    else:
+        answer["message"] = f"All {len(written)} writes done."
+    return answer
+
+
 async def _set_pv(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
+    if arguments.get("writes") is not None:
+        return await _set_many(arguments, ctx)
     pv_name = _require_pv_name(arguments)
     if "value" not in arguments:
         raise ValidationError("Missing required argument: value")
@@ -184,6 +240,10 @@ async def _get_pv_info(arguments: dict[str, Any], ctx: AppContext) -> dict[str, 
 
 
 def _describe_set_pv(arguments: dict[str, Any]) -> str:
+    if arguments.get("writes") is not None:
+        pairs = _writes(arguments)
+        lines = "\n".join(f"  {name} = {value!r}" for name, value in pairs)
+        return f"Write {len(pairs)} PVs (live changes to the machine):\n{lines}"
     value = arguments.get("value", arguments.get("pv_value"))
     return f"Write {value!r} to PV {arguments.get('pv_name')} (a live change to the machine)."
 
@@ -202,7 +262,12 @@ TOOLS = [
     ),
     ToolDefinition(
         name="set_pv",
-        description="Set the value of a PV.",
+        description=(
+            "Set the value of a PV (pv_name, value), or of several PVs in one call (writes: a list of "
+            "{pv_name, value}). Whenever several PVs are to be written for one request - e.g. restarting "
+            "acquisition on every camera - put them all in writes, never one call per PV: the user then "
+            "confirms the whole set once."
+        ),
         input_schema=_SET_PV_SCHEMA,
         handler=_set_pv,
         writes=True,
