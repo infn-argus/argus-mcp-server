@@ -26,7 +26,7 @@ device that measures the spot better, resolved by a group and interface of its o
         - {motor: SCN01:MOT01, camera: SCN01:CAM01, spot: SCN01, s: 1.27}
 
 Its roles (total, centroid_x, centroid_y, sigma_x, sigma_y) then replace the camera's, never mixing the
-two for the position and size. It can also have `match`, how well its numbers describe the image (%), and
+two for the position and size. It can also have `peak`, the brightest point, `match`, how well its numbers describe the image (%), and
 `saturated`, the saturated part of the image (%). The camera still says when it was acquiring.
 """
 
@@ -46,7 +46,7 @@ BIN_S = 300
 BEAM_BIN_S = 60
 MOMENT_ROLES = ("centroid_x", "centroid_y", "sigma_x", "sigma_y")
 CAMERA_ROLES = ("total", *MOMENT_ROLES)
-SPOT_ROLES = (*CAMERA_ROLES, "match", "saturated")
+SPOT_ROLES = (*CAMERA_ROLES, "peak", "match", "saturated")
 SATURATED_PERCENT = 0.01     # more than this, on average, and the size of the spot is not reliable
 
 
@@ -292,18 +292,22 @@ def render(f: dict | None, fmt: Any) -> list[str]:
     unknown = [r["screen"] for r in f["screens"] if not r["known"]]
     gated = f.get("only_with_beam")
     matched = any("match" in (r.get("stats") or {}) for r in used)
+    peaked = any("peak" in (r.get("stats") or {}) for r in used)
+    light = "Light" if used and all(r.get("spot") for r in used) else "Image total"
     if used:
         lines += ["Camera values count only while the screen was in and no screen before it was in the way"
                   f"{', and there was beam' if gated else ''}.", ""]
         if gated and not f["beam_known"]:
             lines += ["When there was beam is not known (no history), so no camera value is given.", ""]
         lines += ["| Screen | In (h) | Times | At end | Behind another (h) | Camera measuring (h) |"
-                  f"{' With beam (h) |' if gated else ''} Image total, mean / max | Centroid X / Y (px) | Size X / Y (px) |"
+                  f"{' With beam (h) |' if gated else ''} {light}, mean / max |{' Peak, mean / max |' if peaked else ''} Centroid X / Y (px) | Size X / Y (px) |"
                   f"{' Match (%) |' if matched else ''}",
-                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- |" + (" --- |" if gated else "") + (" --- |" if matched else "")]
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- |" + (" --- |" if gated else "") + (" --- |" if matched else "") + (" --- |" if peaked else "")]
         for r in used:
             st = r.get("stats") or {}
             total = f"{fmt(st['total']['mean'])} / {fmt(st['total']['max'])}" if "total" in st else "-"
+            if peaked:
+                total += f" | {fmt(st['peak']['mean'])} / {fmt(st['peak']['max'])}" if "peak" in st else " | -"
             off = r.get("centroid_off")
             with_beam = f"{'-' if r.get('beam_hours') is None else fmt(r['beam_hours'])} | " if gated else ""
             lines.append(

@@ -257,3 +257,23 @@ async def test_an_unknown_spot_device_does_not_fall_back_on_the_camera():
     facts = await _spot_facts(_spot_config("SCN99"))
     assert list(facts["screens"]["screens"][1]["stats"]) == ["total"]
     assert "its spot device is not in the report's groups" in render(facts)[1]
+
+
+async def test_the_peak_has_its_column_when_a_spot_device_gives_it():
+    config = _spot_config()
+    config["interfaces"]["spot"] |= {"total": "{pv}:LIGHT", "peak": "{pv}:PEAK"}
+    history = _history() | {f"X:SPOT:SCN02:{k}": [_s(h + 0.5, v) for h in range(24)]
+                            for k, v in {"LIGHT": 900.0, "PEAK": 60.0, "X": 500.0, "SX": 20.0, "MATCH": 80.0}.items()}
+
+    async def body(cfg):
+        return render(await DailyReport(_Archiver(history), _expand).facts(
+            cfg, resolve(cfg, inventory([SPOT_VALUES])), START, END))[1]
+
+    text = await body(config)
+    assert "| Image total, mean / max | Peak, mean / max | Centroid" in text       # SCN01 still counts the whole image
+    assert "| SCN02 | 8 | 1 | out | 2.25 | 5.75 | 900 / 900 | 60 / 60 | 500 / - | 20 / - | 80 |" in text
+    assert "| 100 / 100 | - | not computed | not computed | - |" in text
+    table = [x for x in text.split("## Screens in the beam")[1].splitlines() if x.startswith("|")]
+    assert len({x.count("|") for x in table[:4]}) == 1
+    config["screens"]["line"] = [entry | {"spot": "SCN02"} for entry in config["screens"]["line"]]
+    assert "| Light, mean / max | Peak, mean / max |" in await body(config)
