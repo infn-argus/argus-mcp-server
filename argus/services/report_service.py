@@ -254,6 +254,11 @@ def signals(config: dict) -> list[Signal]:
     auto = shutters.get("auto_close") if isinstance(shutters.get("auto_close"), dict) else {}
     add("shutters", "auto_close", "moving", auto.get("moving"), True)
 
+    screens = config.get("screens") if isinstance(config.get("screens"), dict) else {}
+    for reading in screens.get("readings") or []:
+        if isinstance(reading, dict):
+            add("screens", reading.get("name") or reading.get("pv"), "reading", reading.get("pv"), False)
+
     beam = (config.get("key_pvs") or {}).get("beam_on")
     if isinstance(beam, dict):
         add("beam", "beam_on", "shutter_open", beam.get("shutter_open"), True)
