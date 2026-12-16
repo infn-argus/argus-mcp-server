@@ -333,10 +333,18 @@ class DailyReport:
             if facts["beam"] is not None and isinstance(shutter, Discrete) and shutter.first is not None:
                 facts["beam"]["shutter"] = {"pv": beam["shutter_open"], "open_hours": _open_hours(shutter, hours),
                                             "open_at_end": _num(shutter.last) == 1}
-        facts["screens"] = await report_screens.facts(config, resolution, results, self._archiver, start, end, CONCURRENCY)
+        below = _num(beam.get("below")) if beam else None
+        beam_on = None
+        if below is not None or report_screens.section(config).get("only_with_beam") is True:
+            beam_on = await report_screens.beam_intervals(config, self._archiver, start, end)
+        facts["screens"] = await report_screens.facts(config, resolution, results, self._archiver, start, end, CONCURRENCY,
+                                                      beam_on=beam_on)
         if facts["beam"] is not None and (masked := (facts["screens"] or {}).get("beam")):
             stats = masked["stats"] or {}
             facts["beam"].update(mean=stats.get("mean"), max=stats.get("max"), valid_hours=masked["valid_hours"])
+        if facts["beam"] is not None and below is not None and beam_on is not None:
+            on = await report_screens.summarize(self._archiver, sem, beam["pv"], beam_on) or {}
+            facts["beam"].update(below=below, on_hours=report_screens.hours(beam_on), on_mean=on.get("mean"))
         facts["rf"] = _rf_facts(config, sigs, results)
         facts["timing"] = _timing_facts(sigs, results)
         facts["shutters"] = _shutter_facts(sigs, results, hours)
@@ -608,7 +616,12 @@ def render(facts: dict[str, Any]) -> tuple[str, str]:
         lines += ["## Beam", ""]
         if "valid_hours" in b:
             lines += [f"Counted over the {_fmt(b['valid_hours'])} h with no screen in the way before it.", ""]
-        if b.get("max") is None:
+        if "on_hours" in b and not b["on_hours"]:
+            lines.append(f"No beam: the minute average of `{b['pv']}` never went below {_fmt(b['below'])}.")
+        elif "on_hours" in b:
+            lines.append(f"Beam on for {_fmt(b['on_hours'])} h (minute average of `{b['pv']}` below {_fmt(b['below'])}); "
+                         f"mean then {_fmt(b['on_mean'])}.")
+        elif b.get("max") is None:
             lines.append(f"`{b['pv']}` has no valid reading in the window.")
         elif b.get("above") is not None and b["max"] is not None and b["max"] < b["above"]:
             lines.append(f"No beam: `{b['pv']}` never reached {_fmt(b['above'])} (max {_fmt(b['max'])}).")

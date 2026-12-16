@@ -16,6 +16,9 @@ each screen's camera is summarised only over the time the screen was in with no 
 before it in the way, and each reading only over the time nothing before it was. A
 `key_pvs.beam_on.s` does the same for the beam signal. An entry without `s` is never masked
 and masks nothing: its place in the line is unknown.
+
+With `only_with_beam: true` the cameras count, besides, only while `key_pvs.beam_on` says there
+is beam (its minute average `above` or `below` the limit): the centroid of a dark image is noise.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ Interval = tuple[datetime, datetime]
 MIN_INTERVAL_S = 10          # shorter stays tell nothing about the beam
 MAX_INTERVALS = 50           # per PV: the longest ones, so a flapping switch cannot flood the archiver
 BIN_S = 300
+BEAM_BIN_S = 60
 CAMERA_ROLES = ("total", "centroid_x", "centroid_y", "sigma_x", "sigma_y")
 
 
@@ -85,6 +89,39 @@ def subtract(intervals: list[Interval], holes: list[Interval]) -> list[Interval]
     return out
 
 
+def intersect(a: list[Interval], b: list[Interval]) -> list[Interval]:
+    return subtract(a, subtract(a, b))
+
+
+async def beam_intervals(config: dict, archiver: Any, start: datetime, end: datetime) -> list[Interval] | None:
+    """When key_pvs.beam_on, averaged over a minute, was beyond its limit; None when that cannot be known."""
+    beam = (config.get("key_pvs") or {}).get("beam_on")
+    if not isinstance(beam, dict) or not beam.get("pv"):
+        return None
+    above, below = _float(beam.get("above")), _float(beam.get("below"))
+    if above is None and below is None:
+        return None
+    try:
+        series = await archiver.get_data(beam["pv"], start, end, timeout=30.0,
+                                         max_points=max(1, round((end - start).total_seconds() / BEAM_BIN_S)))
+    except Exception:  # noqa: BLE001 - no history: unknown, not fatal
+        return None
+    # A bin carries the time of its middle, a raw sample the time it starts to hold.
+    half = timedelta(seconds=BEAM_BIN_S / 2 if series.binned else 0)
+    samples = sorted(series.samples, key=lambda x: x.timestamp)
+    if not any(x.timestamp >= start for x in samples):
+        return None
+    out: list[Interval] = []
+    for x, following in zip(samples, [*samples[1:], None]):
+        value = _float(x.value)
+        if value is None or not ((above is not None and value >= above) or (below is not None and value <= below)):
+            continue
+        a, b = max(start, x.timestamp - half), min(end, following.timestamp - half if following else end)
+        if a < b:
+            out.append((a, b))
+    return merge(out)
+
+
 def hours(intervals: list[Interval]) -> float:
     return round(sum((b - a).total_seconds() for a, b in intervals) / 3600, 3)
 
@@ -129,7 +166,8 @@ async def summarize(archiver: Any, sem: asyncio.Semaphore, pv: str, intervals: l
 
 
 async def facts(config: dict, resolution: Resolution, results: dict, archiver: Any,
-                start: datetime, end: datetime, concurrency: int = 16) -> dict[str, Any] | None:
+                start: datetime, end: datetime, concurrency: int = 16,
+                beam_on: list[Interval] | None = None) -> dict[str, Any] | None:
     spec = section(config)
     line = _rows(spec.get("line"), "motor")
     if not line:
@@ -139,6 +177,7 @@ async def facts(config: dict, resolution: Resolution, results: dict, archiver: A
     sem = asyncio.Semaphore(concurrency)
     window = [(start, end)]
     flags: list[dict[str, Any]] = []
+    only_with_beam = spec.get("only_with_beam") is True
 
     def history(device: str, role: str, value: float) -> list[Interval] | None:
         d = devices.get(device)
@@ -174,8 +213,12 @@ async def facts(config: dict, resolution: Resolution, results: dict, archiver: A
             return row
         usable = subtract(seen, subtract(window, on))
         row["measuring_hours"] = hours(usable)
+        counted = usable
+        if only_with_beam:
+            counted = intersect(usable, beam_on or [])
+            row["beam_hours"] = hours(counted) if beam_on is not None else None
         roles = [r for r in CAMERA_ROLES if r in cam.fields]
-        values = await asyncio.gather(*(summarize(archiver, sem, cam.fields[r], usable) for r in roles))
+        values = await asyncio.gather(*(summarize(archiver, sem, cam.fields[r], counted) for r in roles))
         stats = {r: v for r, v in zip(roles, values) if v}
         moments = [v for r, v in stats.items() if r != "total"]
         # All exactly 0 for the whole time is the statistics plugin with ComputeCentroid off, not a beam.
@@ -207,6 +250,9 @@ async def facts(config: dict, resolution: Resolution, results: dict, archiver: A
         valid = subtract(window, blocked_before(s))
         if valid != window:
             out["beam"] = {"valid_hours": hours(valid), "stats": await summarize(archiver, sem, beam["pv"], valid)}
+    if only_with_beam:
+        out["only_with_beam"] = True
+        out["beam_known"] = beam_on is not None
     out["window_hours"] = round((end - start) / timedelta(hours=1), 3)
     return out
 
@@ -221,17 +267,23 @@ def render(f: dict | None, fmt: Any) -> list[str]:
     lines = ["## Screens in the beam", ""]
     used = [r for r in f["screens"] if r.get("inserted_hours")]
     unknown = [r["screen"] for r in f["screens"] if not r["known"]]
+    gated = f.get("only_with_beam")
     if used:
-        lines += ["Camera values count only while the screen was in and no screen before it was in the way.", "",
-                  "| Screen | In (h) | Times | At end | Behind another (h) | Camera measuring (h) | Image total, mean / max | "
-                  "Centroid X / Y (px) | Size X / Y (px) |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+        lines += ["Camera values count only while the screen was in and no screen before it was in the way"
+                  f"{', and there was beam' if gated else ''}.", ""]
+        if gated and not f["beam_known"]:
+            lines += ["When there was beam is not known (no history), so no camera value is given.", ""]
+        lines += ["| Screen | In (h) | Times | At end | Behind another (h) | Camera measuring (h) |"
+                  f"{' With beam (h) |' if gated else ''} Image total, mean / max | Centroid X / Y (px) | Size X / Y (px) |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- |" + (" --- |" if gated else "")]
         for r in used:
             st = r.get("stats") or {}
             total = f"{fmt(st['total']['mean'])} / {fmt(st['total']['max'])}" if "total" in st else "-"
             off = r.get("centroid_off")
+            with_beam = f"{'-' if r.get('beam_hours') is None else fmt(r['beam_hours'])} | " if gated else ""
             lines.append(
                 f"| {r['screen']} | {fmt(r['inserted_hours'])} | {r['insertions']} | {'in' if r['in_at_end'] else 'out'} | "
-                f"{fmt(r['shadowed_hours'])} | {fmt(r['measuring_hours']) if 'measuring_hours' in r else 'no history'} | {total} | "
+                f"{fmt(r['shadowed_hours'])} | {fmt(r['measuring_hours']) if 'measuring_hours' in r else 'no history'} | {with_beam}{total} | "
                 f"{'not computed' if off else pair(st, 'centroid_x', 'centroid_y')} | "
                 f"{'not computed' if off else pair(st, 'sigma_x', 'sigma_y')} |")
     elif len(unknown) < len(f["screens"]):
