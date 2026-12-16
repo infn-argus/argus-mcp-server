@@ -19,6 +19,15 @@ and masks nothing: its place in the line is unknown.
 
 With `only_with_beam: true` the cameras count, besides, only while `key_pvs.beam_on` says there
 is beam (its minute average `above` or `below` the limit): the centroid of a dark image is noise.
+
+A camera's own statistics use every pixel, reflections included. An entry of `line` can name another
+device that measures the spot better, resolved by a group and interface of its own:
+
+        - {motor: SCN01:MOT01, camera: SCN01:CAM01, spot: SCN01, s: 1.27}
+
+Its roles (total, centroid_x, centroid_y, sigma_x, sigma_y) then replace the camera's, never mixing the
+two for the position and size. It can also have `match`, how well its numbers describe the image (%), and
+`saturated`, the saturated part of the image (%). The camera still says when it was acquiring.
 """
 
 from __future__ import annotations
@@ -35,7 +44,10 @@ MIN_INTERVAL_S = 10          # shorter stays tell nothing about the beam
 MAX_INTERVALS = 50           # per PV: the longest ones, so a flapping switch cannot flood the archiver
 BIN_S = 300
 BEAM_BIN_S = 60
-CAMERA_ROLES = ("total", "centroid_x", "centroid_y", "sigma_x", "sigma_y")
+MOMENT_ROLES = ("centroid_x", "centroid_y", "sigma_x", "sigma_y")
+CAMERA_ROLES = ("total", *MOMENT_ROLES)
+SPOT_ROLES = (*CAMERA_ROLES, "match", "saturated")
+SATURATED_PERCENT = 0.01     # more than this, on average, and the size of the spot is not reliable
 
 
 def _parse(t: str) -> datetime:
@@ -188,7 +200,8 @@ async def facts(config: dict, resolution: Resolution, results: dict, archiver: A
         inside = history(entry["motor"], inserted_role, 1)
         # In the way whenever it is not fully out, moving included.
         not_out = history(entry["motor"], extracted_role, 0)
-        screens.append({"name": entry["motor"].split(":")[0], "camera": entry.get("camera"), "s": _float(entry.get("s")),
+        screens.append({"name": entry["motor"].split(":")[0], "camera": entry.get("camera"), "spot": entry.get("spot"),
+                        "s": _float(entry.get("s")),
                         "inside": inside, "blocking": merge([*(inside or []), *(not_out or [])])})
 
     def blocked_before(s: float | None) -> list[Interval]:
@@ -217,13 +230,23 @@ async def facts(config: dict, resolution: Resolution, results: dict, archiver: A
         if only_with_beam:
             counted = intersect(usable, beam_on or [])
             row["beam_hours"] = hours(counted) if beam_on is not None else None
-        roles = [r for r in CAMERA_ROLES if r in cam.fields]
-        values = await asyncio.gather(*(summarize(archiver, sem, cam.fields[r], counted) for r in roles))
-        stats = {r: v for r, v in zip(roles, values) if v}
-        moments = [v for r, v in stats.items() if r != "total"]
+        fields = {r: cam.fields[r] for r in CAMERA_ROLES if r in cam.fields}
+        if x["spot"]:
+            row["spot"] = x["spot"]
+            spot = devices.get(x["spot"])
+            if spot is None:         # a typo: say it, rather than print the camera's numbers as if they were the spot's
+                flags.append({"device": x["name"], "kind": "its spot device is not in the report's groups", "detail": x["spot"]})
+            fields = {r: pv for r, pv in fields.items() if r not in MOMENT_ROLES}
+            fields |= {r: spot.fields[r] for r in SPOT_ROLES if spot and r in spot.fields}
+        values = await asyncio.gather(*(summarize(archiver, sem, pv, counted) for pv in fields.values()))
+        stats = {r: v for r, v in zip(fields, values) if v}
+        if "saturated" in stats and stats["saturated"]["mean"] > SATURATED_PERCENT:
+            flags.append({"device": x["name"], "kind": "image saturated: the size of the spot is not reliable",
+                          "detail": f"{stats['saturated']['mean']:.2g} % of the image on average"})
+        moments = [stats[r] for r in MOMENT_ROLES if r in stats]
         # All exactly 0 for the whole time is the statistics plugin with ComputeCentroid off, not a beam.
         if moments and all(v["min"] == v["max"] == 0 for v in moments):
-            stats = {r: v for r, v in stats.items() if r == "total"}
+            stats = {r: v for r, v in stats.items() if r not in MOMENT_ROLES}
             row["centroid_off"] = True
             flags.append({"device": cam.device.name, "kind": "screen in, but the camera does not compute the centroid"})
         row["stats"] = stats
@@ -268,14 +291,16 @@ def render(f: dict | None, fmt: Any) -> list[str]:
     used = [r for r in f["screens"] if r.get("inserted_hours")]
     unknown = [r["screen"] for r in f["screens"] if not r["known"]]
     gated = f.get("only_with_beam")
+    matched = any("match" in (r.get("stats") or {}) for r in used)
     if used:
         lines += ["Camera values count only while the screen was in and no screen before it was in the way"
                   f"{', and there was beam' if gated else ''}.", ""]
         if gated and not f["beam_known"]:
             lines += ["When there was beam is not known (no history), so no camera value is given.", ""]
         lines += ["| Screen | In (h) | Times | At end | Behind another (h) | Camera measuring (h) |"
-                  f"{' With beam (h) |' if gated else ''} Image total, mean / max | Centroid X / Y (px) | Size X / Y (px) |",
-                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- |" + (" --- |" if gated else "")]
+                  f"{' With beam (h) |' if gated else ''} Image total, mean / max | Centroid X / Y (px) | Size X / Y (px) |"
+                  f"{' Match (%) |' if matched else ''}",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- |" + (" --- |" if gated else "") + (" --- |" if matched else "")]
         for r in used:
             st = r.get("stats") or {}
             total = f"{fmt(st['total']['mean'])} / {fmt(st['total']['max'])}" if "total" in st else "-"
@@ -285,7 +310,11 @@ def render(f: dict | None, fmt: Any) -> list[str]:
                 f"| {r['screen']} | {fmt(r['inserted_hours'])} | {r['insertions']} | {'in' if r['in_at_end'] else 'out'} | "
                 f"{fmt(r['shadowed_hours'])} | {fmt(r['measuring_hours']) if 'measuring_hours' in r else 'no history'} | {with_beam}{total} | "
                 f"{'not computed' if off else pair(st, 'centroid_x', 'centroid_y')} | "
-                f"{'not computed' if off else pair(st, 'sigma_x', 'sigma_y')} |")
+                f"{'not computed' if off else pair(st, 'sigma_x', 'sigma_y')} |"
+                + ((f" {fmt(st['match']['mean'])} |" if "match" in st else " - |") if matched else ""))
+        if matched:
+            lines += ["", "Match: how well the centroid and size describe the image. Low: the spot is not a Gaussian, "
+                          "or there is more than one."]
     elif len(unknown) < len(f["screens"]):
         lines.append("No screen was in the beam.")
     if unknown:
