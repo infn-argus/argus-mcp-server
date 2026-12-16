@@ -335,7 +335,7 @@ class DailyReport:
                                             "open_at_end": _num(shutter.last) == 1}
         below = _num(beam.get("below")) if beam else None
         beam_on = None
-        if below is not None or report_screens.section(config).get("only_with_beam") is True:
+        if below is not None or report_screens.needs_beam(config):
             beam_on = await report_screens.beam_intervals(config, self._archiver, start, end)
         facts["screens"] = await report_screens.facts(config, resolution, results, self._archiver, start, end, CONCURRENCY,
                                                       beam_on=beam_on)

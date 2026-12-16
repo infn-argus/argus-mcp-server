@@ -19,6 +19,8 @@ and masks nothing: its place in the line is unknown.
 
 With `only_with_beam: true` the cameras count, besides, only while `key_pvs.beam_on` says there
 is beam (its minute average `above` or `below` the limit): the centroid of a dark image is noise.
+`readings_only_with_beam: true` does the same for the readings: a BPM without beam has no position, and the
+average of a charge over the hours without beam is not the charge of the beam.
 
 A camera's own statistics use every pixel, reflections included. An entry of `line` can name another
 device that measures the spot better, resolved by a group and interface of its own:
@@ -143,6 +145,10 @@ def section(config: dict) -> dict:
     return s if isinstance(s, dict) else {}
 
 
+def needs_beam(config: dict) -> bool:
+    return any(section(config).get(k) is True for k in ("only_with_beam", "readings_only_with_beam"))
+
+
 def _rows(value: Any, *required: str) -> list[dict]:
     """The well-formed entries: the description is edited by hand, one typo must not stop the report."""
     return [r for r in value or [] if isinstance(r, dict) and all(isinstance(r.get(k), str) for k in required)] \
@@ -190,6 +196,7 @@ async def facts(config: dict, resolution: Resolution, results: dict, archiver: A
     window = [(start, end)]
     flags: list[dict[str, Any]] = []
     only_with_beam = spec.get("only_with_beam") is True
+    readings_with_beam = spec.get("readings_only_with_beam") is True
 
     def history(device: str, role: str, value: float) -> list[Interval] | None:
         d = devices.get(device)
@@ -257,12 +264,16 @@ async def facts(config: dict, resolution: Resolution, results: dict, archiver: A
     async def reading(r: dict) -> dict[str, Any]:
         s = _float(r.get("s"))
         valid = subtract(window, blocked_before(s))
-        stats = await summarize(archiver, sem, r["pv"], valid)
+        counted = intersect(valid, beam_on or []) if readings_with_beam else valid
+        stats = await summarize(archiver, sem, r["pv"], counted)
         if stats and (scale := _float(r.get("scale"))) is not None:
             low, high = sorted((stats["min"] * scale, stats["max"] * scale))
             stats.update(mean=stats["mean"] * scale, min=low, max=high)
-        return {"name": r.get("name") or r["pv"], "pv": r["pv"], "s": s, "unit": r.get("unit"),
-                "valid_hours": hours(valid), "stats": stats}
+        row = {"name": r.get("name") or r["pv"], "pv": r["pv"], "s": s, "unit": r.get("unit"),
+               "valid_hours": hours(valid), "stats": stats}
+        if readings_with_beam:
+            row["beam_hours"] = hours(counted) if beam_on is not None else None
+        return row
 
     rows = await asyncio.gather(*(camera(x) for x in screens))
     readings = await asyncio.gather(*(reading(r) for r in _rows(spec.get("readings"), "pv")))
@@ -275,6 +286,9 @@ async def facts(config: dict, resolution: Resolution, results: dict, archiver: A
             out["beam"] = {"valid_hours": hours(valid), "stats": await summarize(archiver, sem, beam["pv"], valid)}
     if only_with_beam:
         out["only_with_beam"] = True
+    if readings_with_beam:
+        out["readings_only_with_beam"] = True
+    if only_with_beam or readings_with_beam:
         out["beam_known"] = beam_on is not None
     out["window_hours"] = round((end - start) / timedelta(hours=1), 3)
     return out
@@ -325,11 +339,17 @@ def render(f: dict | None, fmt: Any) -> list[str]:
         lines += [*([""] if lines[-1] else []), f"Position not known (no history), so nothing is masked for: {', '.join(unknown)}."]
     lines.append("")
     if f["readings"]:
-        lines += ["## Beam along the line", "", "Each reading counts only while no screen before it was in the way.", "",
-                  "| Reading | Unit | Valid (h) | Mean | Min | Max |", "| --- | --- | --- | --- | --- | --- |"]
+        gated = f.get("readings_only_with_beam")
+        lines += ["## Beam along the line", "", "Each reading counts only while no screen before it was in the way"
+                  f"{', and there was beam' if gated else ''}.", ""]
+        if gated and not f["beam_known"]:
+            lines += ["When there was beam is not known (no history), so no reading is given.", ""]
+        lines += [f"| Reading | Unit | Valid (h) |{' With beam (h) |' if gated else ''} Mean | Min | Max |",
+                  "| --- | --- | --- | --- | --- | --- |" + (" --- |" if gated else "")]
         for r in f["readings"]:
             st = r["stats"]
             cells = f"{fmt(st['mean'])} | {fmt(st['min'])} | {fmt(st['max'])}" if st else "- | - | -"
-            lines.append(f"| {r['name']} | {r.get('unit') or ''} | {fmt(r['valid_hours'])} | {cells} |")
+            with_beam = f"{'-' if r.get('beam_hours') is None else fmt(r['beam_hours'])} | " if gated else ""
+            lines.append(f"| {r['name']} | {r.get('unit') or ''} | {fmt(r['valid_hours'])} | {with_beam}{cells} |")
         lines.append("")
     return lines
