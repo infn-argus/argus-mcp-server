@@ -211,3 +211,69 @@ async def test_above_is_reported_as_before():
     assert set(facts["beam"]) == {"pv", "above", "mean", "max", "bins_with_data"}
     body = render(facts)[1]
     assert "`X:NACQ`: mean 2.75, max 5." in body and "With beam" not in body and "Beam on for" not in body
+
+
+SPOT_VALUES = VALUES + """
+    spots: {devgroup: diag, devtype: spot, iocprefix: "X:SPOT", devices: [{name: SCN01}, {name: SCN02}]}
+"""
+
+
+def _spot_config(name: str = "SCN02") -> dict:
+    first, second = CONFIG["screens"]["line"]
+    return CONFIG | {
+        "interfaces": CONFIG["interfaces"] | {"spot": {
+            "centroid_x": "{pv}:X", "sigma_x": "{pv}:SX", "match": "{pv}:MATCH", "saturated": "{pv}:SAT"}},
+        "groups": CONFIG["groups"] | {"spots": {"select": {"devtype": "spot"}, "interface": "spot"}},
+        "screens": CONFIG["screens"] | {"line": [first, second | {"spot": name}]}}
+
+
+async def _spot_facts(config: dict, saturated: float = 0.0) -> dict:
+    every = [h + 0.5 for h in range(24)]
+    history = _history() | {f"X:SPOT:SCN02:{k}": [_s(h, v) for h in every]
+                            for k, v in {"X": 500.0, "SX": 20.0, "MATCH": 80.0, "SAT": saturated}.items()}
+    # no light for an hour: the spot publishes NaN
+    history["X:SPOT:SCN02:X"][14] = _s(14.5, float("nan"))
+    return await DailyReport(_Archiver(history), _expand).facts(config, resolve(config, inventory([SPOT_VALUES])), START, END)
+
+
+async def test_a_spot_device_replaces_the_cameras_centroid_and_size():
+    facts = await _spot_facts(_spot_config())
+    first, second = facts["screens"]["screens"]
+    assert "spot" not in first and first["centroid_off"]
+    assert second["stats"]["centroid_x"]["mean"] == 500 and second["stats"]["sigma_x"]["mean"] == 20
+    assert second["stats"]["total"]["max"] == 50 and second["measuring_hours"] == 5.75      # still the camera's
+    body = render(facts)[1]
+    assert "| SCN02 | 8 | 1 | out | 2.25 | 5.75 | 50 / 50 | 500 / - | 20 / - | 80 |" in body
+    assert "| not computed | not computed | - |" in body and "saturated" not in body
+
+
+async def test_a_saturated_spot_is_flagged():
+    facts = await _spot_facts(_spot_config(), saturated=0.2)
+    assert ("SCN02", "image saturated: the size of the spot is not reliable") in \
+        {(f["device"], f["kind"]) for f in facts["screens"]["flags"]}
+
+
+async def test_an_unknown_spot_device_does_not_fall_back_on_the_camera():
+    facts = await _spot_facts(_spot_config("SCN99"))
+    assert list(facts["screens"]["screens"][1]["stats"]) == ["total"]
+    assert "its spot device is not in the report's groups" in render(facts)[1]
+
+
+async def test_the_peak_has_its_column_when_a_spot_device_gives_it():
+    config = _spot_config()
+    config["interfaces"]["spot"] |= {"total": "{pv}:LIGHT", "peak": "{pv}:PEAK"}
+    history = _history() | {f"X:SPOT:SCN02:{k}": [_s(h + 0.5, v) for h in range(24)]
+                            for k, v in {"LIGHT": 900.0, "PEAK": 60.0, "X": 500.0, "SX": 20.0, "MATCH": 80.0}.items()}
+
+    async def body(cfg):
+        return render(await DailyReport(_Archiver(history), _expand).facts(
+            cfg, resolve(cfg, inventory([SPOT_VALUES])), START, END))[1]
+
+    text = await body(config)
+    assert "| Image total, mean / max | Peak, mean / max | Centroid" in text       # SCN01 still counts the whole image
+    assert "| SCN02 | 8 | 1 | out | 2.25 | 5.75 | 900 / 900 | 60 / 60 | 500 / - | 20 / - | 80 |" in text
+    assert "| 100 / 100 | - | not computed | not computed | - |" in text
+    table = [x for x in text.split("## Screens in the beam")[1].splitlines() if x.startswith("|")]
+    assert len({x.count("|") for x in table[:4]}) == 1
+    config["screens"]["line"] = [entry | {"spot": "SCN02"} for entry in config["screens"]["line"]]
+    assert "| Light, mean / max | Peak, mean / max |" in await body(config)
