@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from argus.providers.archiver.models import ArchiverSample, ArchiverSeries
 from argus.services.daily_report import DailyReport, render
-from argus.services.report_screens import merge, subtract
+from argus.services.report_screens import beam_intervals, merge, subtract
 from argus.services.report_service import inventory, resolve, signals
 
 START = datetime(2026, 12, 16, tzinfo=timezone.utc)
@@ -155,3 +155,59 @@ async def test_readings_are_scaled_to_their_unit():
     facts = await _facts(history, config)
     assert facts["screens"]["readings"][0]["stats"] | {"hours": 0} == {"mean": -2.0, "min": -3.0, "max": -1.0, "hours": 0}
     assert "| BPM00 x | mm | 24 | -2 | -3 | -1 |" in render(facts)[1]
+
+
+def _with(screens: dict | None = None, beam: dict | None = None) -> dict:
+    return CONFIG | {"screens": CONFIG["screens"] | (screens or {}),
+                     "key_pvs": {"beam_on": beam or CONFIG["key_pvs"]["beam_on"]}}
+
+
+CHARGE = {"pv": "X:FCT", "below": -30, "s": 0.2}
+
+
+def _charge() -> dict:           # beam 8-11 h, a negative signal
+    return {"X:FCT": [_s(h / 2, -120.0 if 8 <= h / 2 < 11 else -0.5) for h in range(48)]}
+
+
+async def test_beam_can_be_below_a_limit():
+    facts = await _facts(_history() | _charge(), _with(beam=CHARGE))
+    assert facts["beam"]["on_hours"] == 3 and facts["beam"]["on_mean"] == -120
+    assert "Beam on for 3 h (minute average of `X:FCT` below -30); mean then -120." in render(facts)[1]
+
+
+async def test_never_below_the_limit_is_no_beam():
+    facts = await _facts(_history() | {"X:FCT": [_s(h, -2.0) for h in range(24)]}, _with(beam=CHARGE))
+    assert "No beam: the minute average of `X:FCT` never went below -30." in render(facts)[1]
+
+
+async def test_cameras_count_only_with_beam_when_asked():
+    dark = [_s(h + 0.5, 100.0 if 8 <= h < 11 else 5000.0) for h in range(24)]
+    history = _history() | _charge() | {"X:SCN01:CAM01:Total": dark}
+    first = (await _facts(history, _with({"only_with_beam": True}, CHARGE)))["screens"]["screens"][0]
+    assert first["measuring_hours"] == 6 and first["beam_hours"] == 3 and first["stats"]["total"]["max"] == 100
+    assert (await _facts(history, _with(beam=CHARGE)))["screens"]["screens"][0]["stats"]["total"]["max"] == 5000
+
+
+async def test_unknown_beam_gives_no_camera_values():
+    facts = await _facts(_history(), _with({"only_with_beam": True}, CHARGE))
+    assert facts["screens"]["screens"][0]["beam_hours"] is None and facts["screens"]["screens"][0]["stats"] == {}
+    assert "When there was beam is not known" in render(facts)[1]
+
+
+async def test_binned_samples_are_centred_on_their_time():
+    class Binned(_Archiver):
+        async def get_data(self, pv, start, end, *, max_points=None, timeout=8.0):
+            bins = [ArchiverSample(timestamp=START + timedelta(seconds=30 + 60 * i), value=-99.0 if i in (10, 11) else 0.0,
+                                   count=60) for i in range(1440)]
+            return ArchiverSeries(pv_name=pv, samples=bins, binned=True)
+
+    on = await beam_intervals(_with(beam=CHARGE), Binned({}), START, END)
+    assert on == [(START + timedelta(minutes=10), START + timedelta(minutes=12))]
+
+
+async def test_above_is_reported_as_before():
+    """A beamline that uses `above` and none of the new options reads and prints what it did."""
+    facts = await _facts(_history(), {k: v for k, v in CONFIG.items() if k != "screens"})
+    assert set(facts["beam"]) == {"pv", "above", "mean", "max", "bins_with_data"}
+    body = render(facts)[1]
+    assert "`X:NACQ`: mean 2.75, max 5." in body and "With beam" not in body and "Beam on for" not in body
