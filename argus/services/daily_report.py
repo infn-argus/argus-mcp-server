@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from argus.services import measurement_folders
+from argus.services import measurement_folders, report_screens
 from argus.services.report_service import Resolution, ResolvedDevice, Signal, signals
 
 # Roles read raw, change by change; every other role is read in bins.
@@ -46,6 +46,8 @@ class Discrete:
     changes: list[tuple[str, Any]] = field(default_factory=list)   # (ISO time, new value) inside the window
     # fraction of the window spent at each value (as text)
     share: dict[str, float] = field(default_factory=dict)
+    # set when nothing is known before the first sample in the window: when that sample was
+    known_from: str | None = None
 
 
 @dataclass
@@ -94,6 +96,7 @@ def summarize_discrete(samples: list, start: datetime, end: datetime) -> Discret
     for s in inside:
         if current is None:          # nothing known before the first sample: no share, no change
             current, t = s.value, s.timestamp
+            out.known_from = _iso(s.timestamp)
             continue
         if s.value == current:
             continue
@@ -330,6 +333,10 @@ class DailyReport:
             if facts["beam"] is not None and isinstance(shutter, Discrete) and shutter.first is not None:
                 facts["beam"]["shutter"] = {"pv": beam["shutter_open"], "open_hours": _open_hours(shutter, hours),
                                             "open_at_end": _num(shutter.last) == 1}
+        facts["screens"] = await report_screens.facts(config, resolution, results, self._archiver, start, end, CONCURRENCY)
+        if facts["beam"] is not None and (masked := (facts["screens"] or {}).get("beam")):
+            stats = masked["stats"] or {}
+            facts["beam"].update(mean=stats.get("mean"), max=stats.get("max"), valid_hours=masked["valid_hours"])
         facts["rf"] = _rf_facts(config, sigs, results)
         facts["timing"] = _timing_facts(sigs, results)
         facts["shutters"] = _shutter_facts(sigs, results, hours)
@@ -599,7 +606,11 @@ def render(facts: dict[str, Any]) -> tuple[str, str]:
     if facts.get("beam"):
         b = facts["beam"]
         lines += ["## Beam", ""]
-        if b.get("above") is not None and b["max"] is not None and b["max"] < b["above"]:
+        if "valid_hours" in b:
+            lines += [f"Counted over the {_fmt(b['valid_hours'])} h with no screen in the way before it.", ""]
+        if b.get("max") is None:
+            lines.append(f"`{b['pv']}` has no valid reading in the window.")
+        elif b.get("above") is not None and b["max"] is not None and b["max"] < b["above"]:
             lines.append(f"No beam: `{b['pv']}` never reached {_fmt(b['above'])} (max {_fmt(b['max'])}).")
         else:
             lines.append(f"`{b['pv']}`: mean {_fmt(b['mean'])}, max {_fmt(b['max'])}.")
@@ -607,6 +618,7 @@ def render(facts: dict[str, Any]) -> tuple[str, str]:
             lines.append(f"Cathode laser shutter (`{sh['pv']}`) open {_fmt(sh['open_hours'])} h, "
                          f"{'open' if sh['open_at_end'] else 'closed'} at the end of the window.")
         lines.append("")
+    lines += report_screens.render(facts.get("screens"), _fmt)
     trips = {k: v for k, v in facts.get("trips", {}).items() if v}
     lines += ["## Trips", ""]
     if trips:
@@ -669,7 +681,7 @@ def render(facts: dict[str, Any]) -> tuple[str, str]:
             lines.append("")
     # RF and shutter flags first: a few machine-level events, not to be pushed past the row limit by
     # dozens of supply state changes.
-    flags = [(section, f) for section in ("rf", "shutters") for f in (facts.get(section) or {}).get("flags", [])]
+    flags = [(section, f) for section in ("rf", "shutters", "screens") for f in (facts.get(section) or {}).get("flags", [])]
     flags += [(g, f) for g, data in groups.items() for f in data.get("flags", [])]
     lines += ["## Flags", ""]
     if flags:

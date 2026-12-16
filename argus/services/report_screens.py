@@ -1,0 +1,250 @@
+"""Screens (flags) that intercept the beam, for the daily report.
+
+A screen in the beam makes its own camera the measurement, and takes the beam away from
+everything after it: what a BPM reads downstream then is not a measurement. So, from the
+`screens` section of deploy/argus-report.yaml:
+
+    screens:
+      inserted: high_limit          # motor role that is 1 when the screen is in the beam
+      extracted: low_limit          # ... and when it is out; neither = moving, still in the way
+      line:                         # in beam order; s in metres from the cathode
+        - {motor: SCN01:MOT01, camera: SCN01:CAM01, s: 1.27}
+      readings:                     # beam measurements along the line
+        - {name: BPM01 x, pv: "X:BPM01:X", s: 1.499, scale: 1.0e-6, unit: mm}   # a PV in nm
+
+each screen's camera is summarised only over the time the screen was in with no screen
+before it in the way, and each reading only over the time nothing before it was. A
+`key_pvs.beam_on.s` does the same for the beam signal. An entry without `s` is never masked
+and masks nothing: its place in the line is unknown.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from argus.services.report_service import Resolution
+
+Interval = tuple[datetime, datetime]
+MIN_INTERVAL_S = 10          # shorter stays tell nothing about the beam
+MAX_INTERVALS = 50           # per PV: the longest ones, so a flapping switch cannot flood the archiver
+BIN_S = 300
+CAMERA_ROLES = ("total", "centroid_x", "centroid_y", "sigma_x", "sigma_y")
+
+
+def _parse(t: str) -> datetime:
+    return datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def _float(v: Any) -> float | None:
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) else None
+
+
+def when(d: Any, value: float, start: datetime, end: datetime) -> list[Interval] | None:
+    """The stretches of the window a discrete PV spent at `value`; None when its history is unknown."""
+    if d is None or getattr(d, "share", None) is None or (d.first is None and not d.changes):
+        return None
+    known = _parse(d.known_from) if d.known_from else start
+    out: list[Interval] = []
+    current, t = d.first, known
+    for at, v in [*((_parse(a), v) for a, v in d.changes), (end, None)]:
+        if _float(current) == value and at > t:
+            out.append((t, at))
+        current, t = v, at
+    return out
+
+
+def merge(intervals: list[Interval]) -> list[Interval]:
+    out: list[Interval] = []
+    for a, b in sorted(intervals):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def subtract(intervals: list[Interval], holes: list[Interval]) -> list[Interval]:
+    out: list[Interval] = []
+    holes = merge(holes)
+    for a, b in merge(intervals):
+        for x, y in holes:
+            if y <= a or x >= b:
+                continue
+            if x > a:
+                out.append((a, x))
+            a = max(a, y)
+        if a < b:
+            out.append((a, b))
+    return out
+
+
+def hours(intervals: list[Interval]) -> float:
+    return round(sum((b - a).total_seconds() for a, b in intervals) / 3600, 3)
+
+
+def section(config: dict) -> dict:
+    s = config.get("screens")
+    return s if isinstance(s, dict) else {}
+
+
+def _rows(value: Any, *required: str) -> list[dict]:
+    """The well-formed entries: the description is edited by hand, one typo must not stop the report."""
+    return [r for r in value or [] if isinstance(r, dict) and all(isinstance(r.get(k), str) for k in required)] \
+        if isinstance(value, list) else []
+
+
+async def summarize(archiver: Any, sem: asyncio.Semaphore, pv: str, intervals: list[Interval]) -> dict[str, Any] | None:
+    """Duration-weighted mean, and min and max, of a PV over the given stretches only."""
+    kept = [i for i in merge(intervals) if (i[1] - i[0]).total_seconds() >= MIN_INTERVAL_S]
+    kept = sorted(kept, key=lambda i: i[0] - i[1])[:MAX_INTERVALS]
+
+    async def one(a: datetime, b: datetime):
+        try:
+            async with sem:
+                points = max(10, round((b - a).total_seconds() / BIN_S))
+                series = await archiver.get_data(pv, a, b, max_points=points, timeout=20.0)
+        except Exception:  # noqa: BLE001 - no history for this stretch: left out, not fatal
+            return None
+        # The appliance also returns the last sample before the stretch: not part of it.
+        rows = [(v, _float(s.min), _float(s.max)) for s in series.samples
+                if a <= s.timestamp < b and (v := _float(s.value)) is not None]
+        if not rows:
+            return None
+        return ((b - a).total_seconds(), sum(r[0] for r in rows) / len(rows),
+                min(r[0] if r[1] is None else r[1] for r in rows), max(r[0] if r[2] is None else r[2] for r in rows))
+
+    parts = [p for p in await asyncio.gather(*(one(a, b) for a, b in kept)) if p]
+    if not parts:
+        return None
+    weight = sum(p[0] for p in parts)
+    return {"mean": sum(p[0] * p[1] for p in parts) / weight, "min": min(p[2] for p in parts),
+            "max": max(p[3] for p in parts), "hours": round(weight / 3600, 3)}
+
+
+async def facts(config: dict, resolution: Resolution, results: dict, archiver: Any,
+                start: datetime, end: datetime, concurrency: int = 16) -> dict[str, Any] | None:
+    spec = section(config)
+    line = _rows(spec.get("line"), "motor")
+    if not line:
+        return None
+    inserted_role, extracted_role = spec.get("inserted") or "high_limit", spec.get("extracted") or "low_limit"
+    devices = {d.device.name: d for d in resolution.devices}
+    sem = asyncio.Semaphore(concurrency)
+    window = [(start, end)]
+    flags: list[dict[str, Any]] = []
+
+    def history(device: str, role: str, value: float) -> list[Interval] | None:
+        d = devices.get(device)
+        return when(results.get(d.fields.get(role, "")), value, start, end) if d else None
+
+    screens: list[dict[str, Any]] = []
+    for entry in line:
+        inside = history(entry["motor"], inserted_role, 1)
+        # In the way whenever it is not fully out, moving included.
+        not_out = history(entry["motor"], extracted_role, 0)
+        screens.append({"name": entry["motor"].split(":")[0], "camera": entry.get("camera"), "s": _float(entry.get("s")),
+                        "inside": inside, "blocking": merge([*(inside or []), *(not_out or [])])})
+
+    def blocked_before(s: float | None) -> list[Interval]:
+        if s is None:
+            return []
+        return merge([i for x in screens if x["s"] is not None and x["s"] < s for i in x["blocking"]])
+
+    async def camera(x: dict) -> dict[str, Any]:
+        row: dict[str, Any] = {"screen": x["name"], "s": x["s"], "known": x["inside"] is not None}
+        if x["inside"] is None:
+            return row
+        shadow = blocked_before(x["s"])
+        seen = subtract(x["inside"], shadow)
+        row.update(inserted_hours=hours(x["inside"]), insertions=len(x["inside"]), in_at_end=bool(x["inside"])
+                   and x["inside"][-1][1] == end, shadowed_hours=round(hours(x["inside"]) - hours(seen), 3))
+        cam = devices.get(x["camera"] or "")
+        if cam is None:
+            return row
+        row["camera"] = cam.device.name
+        on = when(results.get(cam.fields.get("acquiring", "")), 1, start, end)
+        if on is None:
+            return row
+        usable = subtract(seen, subtract(window, on))
+        row["measuring_hours"] = hours(usable)
+        roles = [r for r in CAMERA_ROLES if r in cam.fields]
+        values = await asyncio.gather(*(summarize(archiver, sem, cam.fields[r], usable) for r in roles))
+        stats = {r: v for r, v in zip(roles, values) if v}
+        moments = [v for r, v in stats.items() if r != "total"]
+        # All exactly 0 for the whole time is the statistics plugin with ComputeCentroid off, not a beam.
+        if moments and all(v["min"] == v["max"] == 0 for v in moments):
+            stats = {r: v for r, v in stats.items() if r == "total"}
+            row["centroid_off"] = True
+            flags.append({"device": cam.device.name, "kind": "screen in, but the camera does not compute the centroid"})
+        row["stats"] = stats
+        if hours(seen) >= MIN_INTERVAL_S / 3600 and not usable:
+            flags.append({"device": x["name"], "kind": "screen in the beam without its camera acquiring"})
+        return row
+
+    async def reading(r: dict) -> dict[str, Any]:
+        s = _float(r.get("s"))
+        valid = subtract(window, blocked_before(s))
+        stats = await summarize(archiver, sem, r["pv"], valid)
+        if stats and (scale := _float(r.get("scale"))) is not None:
+            low, high = sorted((stats["min"] * scale, stats["max"] * scale))
+            stats.update(mean=stats["mean"] * scale, min=low, max=high)
+        return {"name": r.get("name") or r["pv"], "pv": r["pv"], "s": s, "unit": r.get("unit"),
+                "valid_hours": hours(valid), "stats": stats}
+
+    rows = await asyncio.gather(*(camera(x) for x in screens))
+    readings = await asyncio.gather(*(reading(r) for r in _rows(spec.get("readings"), "pv")))
+    out: dict[str, Any] = {"screens": list(rows), "readings": list(readings), "flags": flags}
+
+    beam = (config.get("key_pvs") or {}).get("beam_on")
+    if isinstance(beam, dict) and beam.get("pv") and (s := _float(beam.get("s"))) is not None:
+        valid = subtract(window, blocked_before(s))
+        if valid != window:
+            out["beam"] = {"valid_hours": hours(valid), "stats": await summarize(archiver, sem, beam["pv"], valid)}
+    out["window_hours"] = round((end - start) / timedelta(hours=1), 3)
+    return out
+
+
+def render(f: dict | None, fmt: Any) -> list[str]:
+    if not f:
+        return []
+
+    def pair(stats: dict, x: str, y: str) -> str:
+        return " / ".join(fmt(stats[r]["mean"]) if r in stats else "-" for r in (x, y))
+
+    lines = ["## Screens in the beam", ""]
+    used = [r for r in f["screens"] if r.get("inserted_hours")]
+    unknown = [r["screen"] for r in f["screens"] if not r["known"]]
+    if used:
+        lines += ["Camera values count only while the screen was in and no screen before it was in the way.", "",
+                  "| Screen | In (h) | Times | At end | Behind another (h) | Camera measuring (h) | Image total, mean / max | "
+                  "Centroid X / Y (px) | Size X / Y (px) |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for r in used:
+            st = r.get("stats") or {}
+            total = f"{fmt(st['total']['mean'])} / {fmt(st['total']['max'])}" if "total" in st else "-"
+            off = r.get("centroid_off")
+            lines.append(
+                f"| {r['screen']} | {fmt(r['inserted_hours'])} | {r['insertions']} | {'in' if r['in_at_end'] else 'out'} | "
+                f"{fmt(r['shadowed_hours'])} | {fmt(r['measuring_hours']) if 'measuring_hours' in r else 'no history'} | {total} | "
+                f"{'not computed' if off else pair(st, 'centroid_x', 'centroid_y')} | "
+                f"{'not computed' if off else pair(st, 'sigma_x', 'sigma_y')} |")
+    elif len(unknown) < len(f["screens"]):
+        lines.append("No screen was in the beam.")
+    if unknown:
+        lines += [*([""] if lines[-1] else []), f"Position not known (no history), so nothing is masked for: {', '.join(unknown)}."]
+    lines.append("")
+    if f["readings"]:
+        lines += ["## Beam along the line", "", "Each reading counts only while no screen before it was in the way.", "",
+                  "| Reading | Unit | Valid (h) | Mean | Min | Max |", "| --- | --- | --- | --- | --- | --- |"]
+        for r in f["readings"]:
+            st = r["stats"]
+            cells = f"{fmt(st['mean'])} | {fmt(st['min'])} | {fmt(st['max'])}" if st else "- | - | -"
+            lines.append(f"| {r['name']} | {r.get('unit') or ''} | {fmt(r['valid_hours'])} | {cells} |")
+        lines.append("")
+    return lines
