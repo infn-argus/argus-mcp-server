@@ -154,12 +154,10 @@ class OperationsService:
             cache_key, lambda: self._kubernetes.list_iocs(namespace=namespace)
         )
 
-    async def restart_ioc(self, pod_name: str, namespace: str) -> bool:
-        if self._kubernetes is None or not self._kubernetes.is_configured():
-            raise KubernetesError("restart_ioc requires Kubernetes (set KUBECONFIG or run in-cluster).")
-        result = await self._kubernetes.restart_pod(pod_name, namespace)
-        self._kubernetes_cache.invalidate(f"iocs:{namespace}")
-        return result
+    def forget_iocs(self, namespace: str | None = None) -> None:
+        """Drop the cached pod list after a restart, so that the next list_iocs shows what runs now."""
+        for key in {f"iocs:{namespace or 'default'}", "iocs:default"}:
+            self._kubernetes_cache.invalidate(key)
 
     async def execute_procedure(self, name: str, params: dict[str, Any]) -> dict[str, Any]:
         return await self._procedures.execute(name, params)

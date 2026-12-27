@@ -22,6 +22,7 @@ from mcp.types import EmbeddedResource, TextContent, TextResourceContents, Tool
 
 from argus.core.context import AppContext
 from argus.core.errors import ArgusError
+from argus.core.redact import redact
 from argus.core.request_context import current_caller_token, request_scope, writes_need_confirmation
 from argus.mcp_server.confirmation import CONFIRMATION_ARG, ConfirmationStore, caller_key
 
@@ -257,8 +258,8 @@ def _json_default(value: Any) -> Any:
     if hasattr(value, "isoformat"):
         return value.isoformat()
     if hasattr(value, "__dict__"):
-        return value.__dict__
-    return str(value)
+        return redact(value.__dict__)
+    return redact(str(value))
 
 
 def _sanitize(value: Any) -> Any:
@@ -273,11 +274,13 @@ def _sanitize(value: Any) -> Any:
 
 
 def _success_response(result: dict[str, Any]) -> TextContent:
-    payload = _sanitize({"status": "success", **result})
+    # Credentials found in a repo or a log are hidden here, once for every tool. Confirmation previews are
+    # not touched: the person must see exactly what they approve, and it is their own request.
+    payload = redact(_sanitize({"status": "success", **result}))
     text = json.dumps(payload, indent=2, default=_json_default, allow_nan=False)
     return TextContent(type="text", text=text)
 
 
 def _error_response(code: str, message: str) -> TextContent:
-    payload = {"status": "error", "code": code, "message": message}
+    payload = {"status": "error", "code": code, "message": redact(message)}
     return TextContent(type="text", text=json.dumps(payload, indent=2))

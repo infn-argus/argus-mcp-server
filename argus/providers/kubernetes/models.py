@@ -112,3 +112,5 @@ class IocWorkload:
     # ArgoCD's tracking-id annotation "<app>:<group>/<kind>:<ns>/<name>": the
     # Application that manages it. None = not deployed by ArgoCD (kubectl/helm by hand).
     argocd_app: str | None = None
+    chart: str | None = None  # app.kubernetes.io/name: ioc-chart for an IOC, another chart for a service
+    selector: dict[str, str] = field(default_factory=dict)  # the labels of its pods

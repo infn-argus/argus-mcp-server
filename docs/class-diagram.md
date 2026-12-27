@@ -98,7 +98,7 @@ classDiagram
         +set_pv(name, value) PVWriteResult
         +search_pvs(query) list~CFChannel~
         +list_iocs(namespace) list~PodStatus~
-        +restart_ioc(pod, ns) bool
+        +forget_iocs(ns)
         +machine_summary(namespace) MachineSummary
         +execute_procedure(name, params) dict
     }

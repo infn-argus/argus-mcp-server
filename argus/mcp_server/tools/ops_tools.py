@@ -6,6 +6,7 @@ from typing import Any
 from argus.core.context import AppContext
 from argus.core.errors import ValidationError
 from argus.mcp_server.tools.registry import ToolDefinition
+from argus.services.ioc_control import IocControlService
 
 _SEARCH_PVS_SCHEMA = {
     "type": "object",
@@ -27,7 +28,8 @@ _NAMESPACE_SCHEMA = {
 _RESTART_IOC_SCHEMA = {
     "type": "object",
     "properties": {
-        "ioc": {"type": "string", "description": "The IOC's name (as deployed, e.g. sbncamera-02), or its pod's name."},
+        "ioc": {"type": "string", "description": "Name of the IOC (as deployed, e.g. sbncamera-02) or of the "
+                "service (gateway, archiver, olog...), or its pod's name."},
         "action": {"type": "string", "enum": ["restart", "start", "stop"],
                    "description": "restart (default): a new pod. stop: scale it to 0 (its PVs go offline). "
                    "start: sync its ArgoCD Application (or scale to 1 if ArgoCD does not manage it)."},
@@ -67,22 +69,19 @@ def _caller() -> str:
     return f"argus:{who}" if who else "argus"
 
 
+def _ioc_control(ctx: AppContext) -> IocControlService:
+    if ctx.ioc_control is None:
+        raise ValidationError("Restarting, starting and stopping need Kubernetes, which is not configured here.")
+    return ctx.ioc_control
+
+
 async def _restart_ioc(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
     action = arguments.get("action") or "restart"
-    if arguments.get("ioc") or action != "restart":
-        if ctx.ioc_control is None:
-            raise ValidationError("Starting and stopping IOCs needs Kubernetes, which is not configured here.")
-        ioc = arguments.get("ioc") or arguments.get("pod_name")
-        return await ctx.ioc_control.run(action, ioc, arguments.get("namespace"), user=_caller())
-    pod_name = arguments.get("pod_name")
-    namespace = arguments.get("namespace")
-    if not pod_name or not isinstance(pod_name, str):
-        raise ValidationError("pod_name cannot be empty and must be a string.")
-    if not namespace or not isinstance(namespace, str):
-        raise ValidationError("namespace cannot be empty and must be a string.")
-
-    accepted = await ctx.operations_service.restart_ioc(pod_name, namespace)
-    return {"restarted": accepted, "pod_name": pod_name, "namespace": namespace}
+    # A pod name goes through the same checks: deleting a pod that nothing owns would not bring it back.
+    result = await _ioc_control(ctx).run(action, arguments.get("ioc") or arguments.get("pod_name"),
+                                         arguments.get("namespace"), user=_caller())
+    ctx.operations_service.forget_iocs(arguments.get("namespace"))
+    return result
 
 
 async def _execute_procedure(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
@@ -99,13 +98,10 @@ async def _machine_summary(arguments: dict[str, Any], ctx: AppContext) -> dict[s
 
 
 async def _describe_restart_ioc(arguments: dict[str, Any], ctx: AppContext) -> str:
-    action = arguments.get("action") or "restart"
-    if (arguments.get("ioc") or action != "restart") and ctx.ioc_control is not None:
-        # Raises when the action is refused (self-healing app, already stopped...): nothing to confirm then.
-        return await ctx.ioc_control.preview(action, arguments.get("ioc") or arguments.get("pod_name"),
-                                             arguments.get("namespace"))
-    where = f" in namespace {arguments['namespace']}" if arguments.get("namespace") else ""
-    return f"Restart the IOC pod {arguments.get('pod_name')}{where} (its PVs go offline until it is back)."
+    # Raises when the action is refused (self-healing app, already stopped...): nothing to confirm then.
+    return await _ioc_control(ctx).preview(arguments.get("action") or "restart",
+                                           arguments.get("ioc") or arguments.get("pod_name"),
+                                           arguments.get("namespace"))
 
 
 def _describe_procedure(arguments: dict[str, Any]) -> str:
@@ -143,11 +139,12 @@ TOOLS = [
     ToolDefinition(
         name="restart_ioc",
         description=(
-            "Restart, stop or start an IOC, without changing the beamline repo. action restart (default): a new "
+            "Restart, stop or start an IOC, or restart a service of the beamline (gateway, archiver, olog...), "
+            "without changing the beamline repo. Services can only be restarted. action restart (default): a new "
             "pod. stop: scale its StatefulSet/Deployment to 0 - refused when its ArgoCD Application self-heals "
             "(ArgoCD would start it again). start: sync its ArgoCD Application to the repo's target revision, "
             "which also brings back the replicas a stop removed (an IOC ArgoCD does not manage is scaled to 1). "
-            "Give the IOC's name as ioc."
+            "Give the IOC's or the service's name as ioc."
         ),
         input_schema=_RESTART_IOC_SCHEMA,
         handler=_restart_ioc,

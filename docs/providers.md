@@ -98,7 +98,7 @@ method on an unconfigured provider raises that provider's
   exactly the drop-in replacement ADR 0003 anticipated.
 - **Kubernetes and pod status are cached** (30s TTL) via
   `OperationsService`'s injected `AsyncTTLCache`; `restart_ioc` explicitly
-  invalidates the relevant cache key. **ChannelFinder-derived device metadata
+  invalidates the relevant cache key (`forget_iocs`). **ChannelFinder-derived device metadata
   is cached** (300s TTL) inside `DeviceService`. **Live PV values are never
   cached.**
 - **Save & Restore is deliberately read-only.** The real service's
