@@ -1,4 +1,4 @@
-"""Start, stop and restart an IOC, without touching the beamline repo.
+"""Start, stop and restart an IOC, and restart a service, without touching the beamline repo.
 
 * restart: delete the IOC's pod; its StatefulSet/Deployment starts a new one.
 * stop: scale the IOC's workload to 0 replicas. Refused when the IOC's ArgoCD Application
@@ -6,6 +6,10 @@
 * start: sync the IOC's ArgoCD Application (the UI's Sync button), which applies the beamline
   repo's manifests - replicas included - at their target revision. An IOC that ArgoCD does
   not manage is scaled to 1 instead.
+
+A service (gateway, archiver, logbook...) is only restarted, after the same checks as an IOC. It is not
+stopped or started here: some are deployed by the Application of the whole beamline, and a sync of that
+one would touch everything. ARGUS does not restart itself: the answer would be lost with it.
 
 Only workloads of ARGUS's own namespace, and only the Application that manages that
 workload (its tracking annotation) and deploys into that namespace, are ever touched.
@@ -20,6 +24,19 @@ from typing import Any
 from argus.core.errors import ArgusError, ValidationError
 
 ACTIONS = ("restart", "start", "stop")
+ARGUS_CHART = "argus-helm-chart"
+
+# What the person loses while a service restarts, by the name epik8s deploys it as.
+SERVICE_EFFECTS = {
+    "gateway": "Clients that reach PVs through it lose them until it is back.",
+    "pvagateway": "Clients that reach PVs through it lose them until it is back.",
+    "archiver": "Nothing is archived until it is back: the history will have a gap.",
+    "olog": "The logbook cannot be read or written until it is back.",
+    "saveandrestore": "Snapshots cannot be taken or restored until it is back.",
+    "alarmserver": "Alarms are not followed until it is back.",
+    "channelfinder": "PVs cannot be searched by name until it is back.",
+    "mysql": "The services that keep their data in it fail until it is back.",
+}
 
 
 class IocControlError(ArgusError):
@@ -32,6 +49,7 @@ class IocTarget:
     app: dict | None                   # the ArgoCD Application, when one manages it
     namespace: str
     ioc: str = ""
+    service: bool = False              # a service of the beamline, not an IOC
 
     @property
     def app_name(self) -> str | None:
@@ -70,11 +88,18 @@ class IocControlService:
             raise IocControlError(f"This ARGUS controls IOCs in '{self._namespace}' only, not '{ns}'.")
         name = (ioc or "").strip()
         if not name:
-            raise ValidationError("Say which IOC: its name (or its pod's name).")
-        workloads = await self._k8s.list_ioc_workloads(ns)
+            raise ValidationError("Say which IOC or service: its name (or its pod's name).")
         stem = re.sub(r"-(\d+|[a-z0-9]{8,10}-[a-z0-9]{5})$", "", name)      # a pod name -> its workload
-        found = [w for w in workloads if name.lower() in (w.instance.lower(), w.name.lower())] or \
-                [w for w in workloads if stem.lower() in (w.instance.lower(), w.name.lower())]
+
+        def matching(workloads: list[Any]) -> list[Any]:
+            return [w for w in workloads if name.lower() in (w.instance.lower(), w.name.lower())] or \
+                   [w for w in workloads if stem.lower() in (w.instance.lower(), w.name.lower())]
+
+        found = matching(await self._k8s.list_ioc_workloads(ns))
+        service = False
+        if not found:
+            found = matching(await self._k8s.list_service_workloads(ns))
+            service = bool(found)
         if not found:
             # Not deployed (never synced, or its workload is gone): its Application, by epik8s' naming
             # <namespace>-<ioc>-ioc, can still be started.
@@ -84,7 +109,7 @@ class IocControlService:
                 if app is not None:
                     self._same_namespace(app, ns)
                     return IocTarget(workload=None, app=app, namespace=ns, ioc=ioc_name)
-            raise IocControlError(f"No IOC '{name}' is deployed in '{ns}', and there is no ArgoCD Application "
+            raise IocControlError(f"No IOC or service '{name}' is deployed in '{ns}', and there is no ArgoCD Application "
                                   f"{ns}-{name.lower()}-ioc to start it from.")
         if len(found) > 1:
             raise IocControlError(f"'{name}' matches several workloads: "
@@ -93,7 +118,7 @@ class IocControlService:
         app = await self._k8s.get_argocd_application(workload.argocd_app, self._argocd) if workload.argocd_app else None
         if app is not None:
             self._same_namespace(app, ns)
-        return IocTarget(workload=workload, app=app, namespace=ns, ioc=workload.instance)
+        return IocTarget(workload=workload, app=app, namespace=ns, ioc=workload.instance, service=service)
 
     @staticmethod
     def _same_namespace(app: dict, ns: str) -> None:
@@ -113,6 +138,9 @@ class IocControlService:
                 return f"Start IOC {t.ioc}: scale {t.describe()} to 1 replica (not managed by ArgoCD)."
             return (f"Start IOC {t.ioc}: sync ArgoCD Application {t.app_name} to its target revision "
                     f"(applies the beamline repo's manifests, replicas included). Now: {t.describe()}.")
+        if t.service:
+            effect = SERVICE_EFFECTS.get(t.ioc.lower(), "It does not answer until it is back.")
+            return f"Restart service {t.ioc}: delete its pod so {t.describe()} starts a new one. {effect}"
         return (f"Restart IOC {t.ioc}: delete its pod so {t.describe()} starts a new one. Its PVs go "
                 "offline until it is back.")
 
@@ -120,6 +148,17 @@ class IocControlService:
     def _check(action: str, t: IocTarget) -> None:
         if action not in ACTIONS:
             raise ValidationError(f"action must be one of {', '.join(ACTIONS)}.")
+        if t.service:
+            where = f"in ArgoCD ({t.app_name})" if t.app_name else "in Kubernetes"
+            if t.workload.chart == ARGUS_CHART:
+                raise IocControlError(f"{t.workload.name} is ARGUS itself: it cannot {action} itself. A person can, {where}.")
+            if action != "restart":
+                raise IocControlError(f"{t.ioc} is a service: ARGUS can restart it, not {action} it. A person can, {where}.")
+            if t.workload.replicas == 0:
+                raise IocControlError(f"{t.ioc} is stopped (0 replicas): there is nothing to restart. A person can start it {where}.")
+            if not t.workload.selector:
+                raise IocControlError(f"The pods of {t.ioc} cannot be identified, so it was not restarted.")
+            return
         if t.workload is None and action != "start":
             raise IocControlError(f"{t.ioc} is not deployed ({t.app_state}): there is nothing to {action}; start it "
                                   "instead.")
@@ -154,9 +193,11 @@ class IocControlService:
             await self._k8s.sync_argocd_application(t.app_name, self._argocd, initiated_by=user)
             return {"ioc": t.ioc, "started": f"ArgoCD sync of {t.app_name} requested",
                     "next_step": "The pod comes up in a minute or so; check it with inspect_pod."}
-        pods = await self._k8s.list_iocs(t.namespace, label_selector=f"app.kubernetes.io/instance={w.instance}")
+        selector = ",".join(f"{k}={v}" for k, v in sorted(w.selector.items())) if t.service \
+            else f"app.kubernetes.io/instance={w.instance}"
+        pods = await self._k8s.list_iocs(t.namespace, label_selector=selector)
         if not pods:
             raise IocControlError(f"{t.ioc} has no pod to restart.")
         for pod in pods:
             await self._k8s.restart_pod(pod.name, t.namespace)
-        return {"ioc": t.ioc, "restarted": [p.name for p in pods]}
+        return {"service" if t.service else "ioc": t.ioc, "restarted": [p.name for p in pods]}

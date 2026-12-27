@@ -37,6 +37,7 @@ NETWORK_STATUS_ANNOTATION = "k8s.v1.cni.cncf.io/network-status"
 
 # ioc-chart's chart name label, and ArgoCD's resource-tracking annotation.
 IOC_CHART_SELECTOR = "app.kubernetes.io/name=ioc-chart"
+SERVICE_SELECTOR = "app.kubernetes.io/name!=ioc-chart"
 ARGOCD_TRACKING_ANNOTATION = "argocd.argoproj.io/tracking-id"
 
 # Node labels that describe hardware features or are duplicates of others:
@@ -284,13 +285,20 @@ class KubernetesProvider:
 
     async def list_ioc_workloads(self, namespace: str | None = None) -> list[IocWorkload]:
         """Every ioc-chart StatefulSet and Deployment in the namespace (needs apps get/list)."""
+        return await self._list_workloads(namespace, IOC_CHART_SELECTOR)
+
+    async def list_service_workloads(self, namespace: str | None = None) -> list[IocWorkload]:
+        """The other StatefulSets and Deployments: gateway, archiver, logbook... (needs apps get/list)."""
+        return await self._list_workloads(namespace, SERVICE_SELECTOR)
+
+    async def _list_workloads(self, namespace: str | None, selector: str) -> list[IocWorkload]:
         self._require_configured()
         ns = _check_name("namespace", self._namespace_or_default(namespace))
         apps = self._apps_v1()
         try:
             sts, deps = await asyncio.gather(
-                asyncio.to_thread(apps.list_namespaced_stateful_set, ns, label_selector=IOC_CHART_SELECTOR),
-                asyncio.to_thread(apps.list_namespaced_deployment, ns, label_selector=IOC_CHART_SELECTOR),
+                asyncio.to_thread(apps.list_namespaced_stateful_set, ns, label_selector=selector),
+                asyncio.to_thread(apps.list_namespaced_deployment, ns, label_selector=selector),
             )
         except Exception as exc:  # noqa: BLE001
             if getattr(exc, "status", None) == 403:
@@ -601,6 +609,8 @@ def _to_workload(kind: str, obj: Any) -> IocWorkload:
         ready_replicas=int(getattr(status, "ready_replicas", 0) or 0) if status else 0,
         created=created,
         argocd_app=tracking.split(":", 1)[0] if tracking else None,
+        chart=labels.get("app.kubernetes.io/name"),
+        selector=dict(getattr(getattr(spec, "selector", None), "match_labels", None) or {}),
     )
 
 

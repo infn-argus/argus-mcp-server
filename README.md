@@ -79,7 +79,7 @@ input schemas, enforced by
 | `update_logbook_entry` | Change an existing logbook entry (as the signed-in user), or add charts to it; Olog keeps the old version |
 | `get_logs` | Search historical application/IOC logs (Elasticsearch) |
 | `list_iocs` | List IOCs and their Kubernetes pod status |
-| `restart_ioc` | Restart an IOC's pod |
+| `restart_ioc` | Restart, stop or start an IOC; restart a service (gateway, archiver, olog, ...) |
 | `inspect_pod` | Diagnose a pod (or an IOC's pod): restarts and why, node, Multus networks and IPs, placement, events, per-interface rates/drops (Prometheus), with findings |
 | `inspect_node` | Diagnose a node as a bottleneck: conditions, labels, pods on it and their extra networks, interface rates vs link speed, drops, UDP buffer overflows, softirq CPU, with findings |
 | `machine_summary` | Machine-wide IOC health + recent alarm counts |
@@ -156,6 +156,25 @@ guarantee.
 `set_pv` takes several writes at once (`writes: [{pv_name, value}, ...]`,
 up to 100): the user sees them all in one preview and confirms them with
 one code.
+
+## Restarting IOCs and services
+
+`restart_ioc` works on the IOCs and services of ARGUS's own namespace. Before
+anyone confirms, it finds the workload that owns the pod and shows its state
+in Kubernetes and in ArgoCD, and what is interrupted meanwhile. A pod that no
+StatefulSet or Deployment there owns is refused: nothing might bring it back.
+Services can be restarted only, not stopped or started: some are deployed by
+the Application of the whole beamline, and syncing that one would touch
+everything. ARGUS does not restart itself.
+
+## Credentials in results
+
+What a tool returns can come from a beamline repo or a log that holds a
+password, a token or a password hash. Every result and error passes through
+`argus/core/redact.py`, which replaces them with `[hidden by ARGUS]`; names of
+Kubernetes Secrets, variables and token URLs stay readable. It is best effort
+and hides nothing that was returned earlier: a credential that has been in git
+or in a log should be changed.
 
 ## Magnet sets
 
