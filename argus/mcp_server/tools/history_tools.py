@@ -285,6 +285,13 @@ def _iso(ts: datetime) -> str:
     return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_EMPTY_BINS_NOTE = (
+    " A row with count 0 starts a stretch without new samples, up to the next row or the end of the range: its "
+    "value is the last one archived. There the PV did not change, or was not being archived. That last sample "
+    "is in the row before, if there is one."
+)
+
+
 def _history_payload(series: Any, start: datetime, end: datetime, max_chars: int) -> dict[str, Any]:
     """Compact, chart-ready: one row per point, columns named once."""
     samples = series.samples
@@ -306,7 +313,8 @@ def _history_payload(series: Any, start: datetime, end: datetime, max_chars: int
              _num(s.min if s.min is not None else s.value),
              _num(s.max if s.max is not None else s.value),
              s.count if s.count is not None else 1]
-            for s in samples
+            for n, s in enumerate(samples)
+            if not (s.count == 0 and n and samples[n - 1].count == 0)  # of a run of empty bins, the first
         ]
         payload.update(
             mode="binned",
@@ -315,8 +323,15 @@ def _history_payload(series: Any, start: datetime, end: datetime, max_chars: int
             columns=["time", "mean", "min", "max", "count"],
             points=rows,
             note="Each point is a time bin of the archived samples. For a chart, draw mean as the line and "
-            "min..max as a band, so spikes the mean hides stay visible. Times are UTC.",
+            "min..max as a band, so spikes the mean hides stay visible. Times are UTC."
+            + (_EMPTY_BINS_NOTE if any(r[4] == 0 for r in rows) else ""),
         )
+        if series.bins_left_out:
+            payload["bins_left_out"] = (
+                f"{series.bins_left_out} bins with the same numbers as the bin before are not listed: the archiver "
+                "did not say whether they hold new samples. Do not say what the PV did there; ask again with a "
+                "shorter range."
+            )
         lows = [r[2] for r in rows if isinstance(r[2], (int, float))]
         highs = [r[3] for r in rows if isinstance(r[3], (int, float))]
     else:

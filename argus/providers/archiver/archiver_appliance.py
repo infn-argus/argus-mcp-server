@@ -8,8 +8,9 @@ wrapper — the same approach every EPICS site's own scripts use.
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
-from typing import ClassVar
+from typing import Any, ClassVar
 from urllib.parse import urlencode
 
 import httpx
@@ -23,6 +24,37 @@ from argus.providers.archiver.exceptions import (
 )
 from argus.providers.archiver.models import ArchiverSample, ArchiverSeries
 from argus.providers.base import ProviderHealth, ProviderStatus
+
+
+_BINS = "optimized_"
+# The same bins, plus each bin's last sample. Not used for every request: with few samples in the
+# range it leaves out the last one before it, which optimized_N gives.
+_BINS_WITH_LAST = "optimLastSample_"
+
+
+def _repeated_bins(points: list[dict]) -> set[int]:
+    """Positions of the bins that are identical to the one before."""
+    return {
+        n for n in range(1, len(points))
+        if isinstance(points[n]["val"], list) and len(points[n]["val"]) == 5
+        and points[n]["val"] == points[n - 1]["val"]
+    }
+
+
+def _without_repeats(points: list[dict], repeated: set[int], bins: dict[int, list]) -> tuple[list[dict], int]:
+    """The points with the last archived value in every empty bin, and how many repeats had to be left out."""
+    out: list[dict] = []
+    left_out = 0
+    for n, point in enumerate(points):
+        known = bins.get(point["secs"]) if isinstance(point["val"], list) else None
+        if known is not None and (n in repeated or known[4] == 0):
+            count, last = known[4:]
+            point = {**point, "val": [last, 0.0, last, last, 0] if count == 0 else known[:5]}
+        elif n in repeated:
+            left_out += 1
+            continue
+        out.append(point)
+    return out, left_out
 
 
 def _sample(point: dict, binned_query: bool) -> ArchiverSample:
@@ -78,34 +110,67 @@ class ArchiverApplianceProvider:
         as about N time bins, each [mean, stddev, min, max, count]; a range
         with fewer comes back raw. One request, and the reduction happens on
         the appliance - a day of a 1 Hz PV is ~86k samples otherwise.
+
+        A PV that stops changing has no samples in the bins that follow, and
+        ``optimized_N`` fills those with the numbers of the last bin that had
+        some: a pressure that rose from vacuum to 1000 mbar and stayed there
+        reads "mean 60, min 1e-6" for days. Two equal bins can also be real (a
+        signal that toggles regularly), so when a bin repeats, the appliance is
+        asked again with an operator that tells the two apart. Empty bins then
+        have ``count`` 0 and the last value archived; repeats that could
+        not be told apart are left out and counted in ``bins_left_out``.
         """
         self._require_configured()
         if max_points is not None and operator is None:
-            operator = f"optimized_{int(max_points)}"
-        pv_query = f"{operator}({pv_name})" if operator else pv_name
-        params = {"pv": pv_query, "from": _iso(start), "to": _iso(end)}
-        url = f"{self._settings.base_url}/retrieval/data/getData.json"
+            operator = f"{_BINS}{int(max_points)}"
+        binned_query = bool(operator and operator.startswith(_BINS))
+        deadline = time.monotonic() + timeout
+        payload = await self._retrieve(pv_name, start, end, operator, timeout)
 
-        try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.get(url, params=params)
-                resp.raise_for_status()
-                payload = resp.json()
-        except httpx.TimeoutException as exc:
-            raise ArchiverTimeoutError(f"Timeout retrieving archiver data for '{pv_name}'") from exc
-        except httpx.HTTPError as exc:
-            raise ArchiverUnavailableError(f"Archiver Appliance unreachable: {exc}") from exc
-
-        binned_query = bool(operator and operator.startswith("optimized_"))
+        left_out = 0
         try:
             series = payload[0]
-            samples = [_sample(point, binned_query) for point in series.get("data", [])]
+            points = series.get("data", [])
+            if binned_query and (repeated := _repeated_bins(points)):
+                bins = await self._bins_with_last(pv_name, start, end, operator, deadline - time.monotonic())
+                points, left_out = _without_repeats(points, repeated, bins)
+            samples = [_sample(point, binned_query) for point in points]
             units = (series.get("meta") or {}).get("EGU") or None
         except (KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ArchiverQueryError(f"Unexpected Archiver Appliance response shape for '{pv_name}': {exc}") from exc
 
         binned = any(s.count is not None for s in samples)
-        return ArchiverSeries(pv_name=pv_name, samples=samples, units=units, binned=binned)
+        return ArchiverSeries(pv_name=pv_name, samples=samples, units=units, binned=binned, bins_left_out=left_out)
+
+    async def _bins_with_last(
+        self, pv_name: str, start: datetime, end: datetime, operator: str, timeout: float
+    ) -> dict[int, list]:
+        """Each bin's [mean, stddev, min, max, count, last] by its time; empty when the appliance does not say."""
+        if timeout < 0.5:  # the caller's time is up: better the trend without the repeats than no trend
+            return {}
+        try:
+            payload = await self._retrieve(
+                pv_name, start, end, operator.replace(_BINS, _BINS_WITH_LAST, 1), timeout
+            )
+            return {p["secs"]: p["val"] for p in payload[0]["data"] if isinstance(p["val"], list) and len(p["val"]) == 6}
+        except (ArchiverTimeoutError, ArchiverUnavailableError, KeyError, IndexError, TypeError,
+                ValueError):
+            return {}
+
+    async def _retrieve(
+        self, pv_name: str, start: datetime, end: datetime, operator: str | None, timeout: float
+    ) -> Any:
+        params = {"pv": f"{operator}({pv_name})" if operator else pv_name, "from": _iso(start), "to": _iso(end)}
+        url = f"{self._settings.base_url}/retrieval/data/getData.json"
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.get(url, params=params)
+                resp.raise_for_status()
+                return resp.json()
+        except httpx.TimeoutException as exc:
+            raise ArchiverTimeoutError(f"Timeout retrieving archiver data for '{pv_name}'") from exc
+        except httpx.HTTPError as exc:
+            raise ArchiverUnavailableError(f"Archiver Appliance unreachable: {exc}") from exc
 
     def viewer_url(self, pv_name: str | list[str], start: datetime, end: datetime) -> str | None:
         """Link to the appliance's own web viewer (archViewer) for these PVs and range:

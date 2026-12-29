@@ -54,6 +54,7 @@ class _Series:
     v: np.ndarray  # mean for bins, value for raw samples
     lo: np.ndarray
     hi: np.ndarray
+    bins_left_out: int = 0
 
 
 @dataclass
@@ -79,7 +80,7 @@ def _to_series(series: ArchiverSeries) -> _Series:
         hi.append(float(s.max if s.max is not None else s.value))
         total += s.count if s.count is not None else 1
     return _Series(series.pv_name, series.units, series.binned, total,
-                   np.array(t), np.array(v), np.array(lo), np.array(hi))
+                   np.array(t), np.array(v), np.array(lo), np.array(hi), series.bins_left_out)
 
 
 def _num(x: float) -> float | None:
@@ -166,7 +167,9 @@ class PlotService:
             "end": end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "pvs": [
                 {"pv": s.pv, "units": s.units, "samples_in_range": s.samples_in_range,
-                 "points_used": int(s.t.size), "binned": s.binned}
+                 "points_used": int(s.t.size), "binned": s.binned,
+                 # Bins the archiver could not tell from a repeat: the line there is not a measurement.
+                 **({"bins_left_out": s.bins_left_out} if s.bins_left_out else {})}
                 for s in series
             ],
             **numbers,

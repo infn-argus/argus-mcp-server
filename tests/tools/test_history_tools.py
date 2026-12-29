@@ -263,7 +263,7 @@ def _archiver_answers(data):
 
 @respx.mock
 async def test_get_history_shares_the_points_among_the_pvs_and_says_so(app_context):
-    route = _archiver_answers([_bin(1795696848 + n, 1.0, 0.5, 9.5, 10) for n in range(60)])
+    route = _archiver_answers([_bin(1795696848 + n, 1.0 + n / 100, 0.5, 9.5, 10) for n in range(60)])
     payload = await _history(app_context, {"pv_name": "A", "compare_with": ["B", "C", "D", "E", "F"]})
     assert {c.request.url.params["pv"] for c in route.calls} == {f"optimized_60({pv})" for pv in "ABCDEF"}
     assert "60 points per PV instead of 120" in payload["points_reduced"]
@@ -272,7 +272,7 @@ async def test_get_history_shares_the_points_among_the_pvs_and_says_so(app_conte
 
 @respx.mock
 async def test_get_history_limits_a_request_for_too_many_points(app_context):
-    route = _archiver_answers([_bin(1795696848 + n, 1.0, 0.5, 9.5, 10) for n in range(360)])
+    route = _archiver_answers([_bin(1795696848 + n, 1.0 + n / 100, 0.5, 9.5, 10) for n in range(360)])
     payload = await _history(app_context, {"pv_name": "A", "max_points": 2000})
     assert route.calls.last.request.url.params["pv"] == "optimized_360(A)"
     assert payload["point_count"] == 360 and "instead of 2000" in payload["points_reduced"]
@@ -321,3 +321,65 @@ async def test_get_history_says_when_alarms_are_not_all_listed(app_context):
     _archiver_answers(data)
     payload = await _history(app_context, {"pv_name": "A"})
     assert len(payload["alarm_points"]) == 50 and "first 50 of 70" in payload["alarm_points_note"]
+
+
+# --- stretches without samples ---
+
+
+def _pressure_rise(knows_empty_bins=True):
+    """Vacuum, a rise to 1010 at the end of the second bin, then two days without samples and one more sample."""
+    vacuum, rise, later = [2e-6, 0.1, 1e-6, 3e-6, 500.0], [62.0, 204.0, 1e-6, 1010.0, 300.0], [1010.0, 0.0, 1010.0, 1010.0, 1.0]
+    held = [1010.0, 0.0, 1010.0, 1010.0, 0.0, 1010.0]
+    old = [vacuum, rise, rise, rise, rise, later]
+    new = [[*vacuum, 2e-6], [*rise, 1010.0], held, held, held, [*later, 1010.0]]
+
+    def answer(request):
+        asks_last = request.url.params["pv"].startswith("optimLastSample_")
+        if asks_last and not knows_empty_bins:
+            return httpx.Response(404)
+        return httpx.Response(200, json=[{"meta": {"EGU": "mbar"}, "data": [
+            {"secs": 1900000000 + 57600 * n, "nanos": 0, "val": v} for n, v in enumerate(new if asks_last else old)]}])
+
+    respx.get(_ARCHIVER).mock(side_effect=answer)
+
+
+@respx.mock
+async def test_get_history_gives_a_stretch_without_samples_once_with_the_value_held(app_context):
+    _pressure_rise()
+    payload = await _history(app_context, {"pv_name": "LAB:VAC:G1:PRES"})
+    assert [row[1:] for row in payload["points"]] == [
+        [2e-6, 1e-6, 3e-6, 500], [62.0, 1e-6, 1010.0, 300], [1010.0, 1010.0, 1010.0, 0], [1010.0, 1010.0, 1010.0, 1]]
+    assert payload["samples_in_range"] == 801 and payload["point_count"] == 4
+    assert "count 0" in payload["note"] and "was not being archived" in payload["note"]
+    assert payload["summary"]["last"] == 1010.0 and "bins_left_out" not in payload
+
+
+@respx.mock
+async def test_get_history_says_which_bins_it_could_not_check(app_context):
+    _pressure_rise(knows_empty_bins=False)
+    payload = await _history(app_context, {"pv_name": "LAB:VAC:G1:PRES"})
+    assert [row[4] for row in payload["points"]] == [500, 300, 1]
+    assert payload["bins_left_out"].startswith("3 bins") and "count 0" not in payload["note"]
+
+
+@respx.mock
+async def test_get_history_without_empty_bins_does_not_mention_them(app_context):
+    _archiver_answers([_bin(1795696848 + n, 1.0 + n, 0.5, 9.5, 10) for n in range(5)])
+    assert "count 0" not in (await _history(app_context, {"pv_name": "A"}))["note"]
+
+
+@respx.mock
+async def test_plot_draws_the_value_held_in_a_stretch_without_samples(app_context):
+    _pressure_rise()
+    response = await _plot(app_context, {"pvs": ["LAB:VAC:G1:PRES"], "kind": "trend"})
+    payload, page = json.loads(response[0].text), response[1].resource.text
+    assert payload["pvs"][0]["samples_in_range"] == 801 and "bins_left_out" not in payload["pvs"][0]
+    assert page.count("62.0") == 1  # the mean of the bin with the rise, not repeated for two days
+
+
+@respx.mock
+async def test_plot_says_when_bins_could_not_be_checked(app_context):
+    _pressure_rise(knows_empty_bins=False)
+    response = await _plot(app_context, {"pvs": ["LAB:VAC:G1:PRES"], "kind": "trend"})
+    payload = json.loads(response[0].text)
+    assert payload["pvs"][0]["bins_left_out"] == 3

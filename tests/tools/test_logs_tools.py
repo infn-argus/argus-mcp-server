@@ -3,6 +3,7 @@ import json
 import httpx
 import respx
 
+from argus.core.excerpt import MAX_CHARS
 from argus.mcp_server.server import build_registry
 
 
@@ -93,7 +94,7 @@ async def test_search_pod_logs_names_the_pods_it_could_not_show(app_context):
     words = [a + b + c for a in "abcdefghij" for b in "abcdefghij" for c in "ab"]
     streams = {f"ioc-{pod}": [f"{word} {pod} " + "z" * 400 for word in words] for pod in ("one", "two")}
     payload, text = await _search(app_context, streams, limit=5000)
-    assert len(text) < 40_000
+    assert len(text) < MAX_CHARS + 1_000
     shown = sum(x.get("similar_lines", 1) for source in payload["logs"] for x in source["lines"])
     assert shown + payload["not_shown"]["lines"] == payload["lines_read"] == 400
     assert set(payload["not_shown"]["pods"]) == {"ioc-one", "ioc-two"}
@@ -122,3 +123,13 @@ async def test_get_logs_missing_query_returns_validation_error(app_context):
     payload = json.loads(response[0].text)
     assert payload["status"] == "error"
     assert payload["code"] == "validation_error"
+
+
+async def test_search_pod_logs_of_many_pods_with_short_lines_stays_within_the_limit(app_context):
+    # Most of such a result is not the lines but the names and times around them.
+    words = [a + b for a in "abcdefghij" for b in "abcdefghij"]
+    streams = {f"ioc-{w}-0": [f"{w} {v} started {n}" for v in words for n in range(2)] for w in words[:20]}
+    payload, text = await _search(app_context, streams, limit=5000)
+    assert MAX_CHARS * 0.8 < len(text) < MAX_CHARS + 2_000
+    shown = sum(x.get("similar_lines", 1) for source in payload["logs"] for x in source["lines"])
+    assert shown + payload["not_shown"]["lines"] == payload["lines_read"]

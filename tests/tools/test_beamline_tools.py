@@ -6,6 +6,7 @@ import respx
 
 from argus.config.settings import GitHubSettings
 from argus.core.context import AppContext
+from argus.core.excerpt import MAX_CHARS
 from argus.mcp_server.server import build_registry
 from argus.providers.git.github import GitHubProvider
 from argus.services.beamline_inventory_service import BeamlineDevice, BeamlineInventoryService, InventoryListing
@@ -215,7 +216,7 @@ async def test_long_list_names_every_device_and_gives_its_exact_pvs(app_context)
         for pattern in g["key_pvs"].values()
     }
     assert pvs == {pv for d in devices for pv in d.key_pvs.values()}
-    assert "Too many devices" in payload["note"] and len(text) < 25_000
+    assert "Too many devices" in payload["note"] and len(text) < MAX_CHARS + 1_000
 
 
 async def test_a_name_that_is_part_of_another_word_does_not_become_a_pattern(app_context):
@@ -241,7 +242,7 @@ async def test_a_list_that_cannot_fit_says_how_many_devices_are_missing(app_cont
     missing = payload["not_shown"]
     assert payload["device_count"] == 900 == len(_names(payload)) + missing["devices"]
     assert sum(missing["by_devgroup"].values()) == missing["devices"] and set(missing["by_devgroup"]) == {"mag", "vac"}
-    assert "all of them" not in payload["note"] and len(text) < 30_000
+    assert "all of them" not in payload["note"] and len(text) < MAX_CHARS + 1_500
 
 
 async def test_name_gives_the_details_of_one_device(app_context):
