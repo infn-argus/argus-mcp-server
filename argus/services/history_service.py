@@ -33,9 +33,10 @@ class HistoryService:
         self._loki = loki
 
     async def get_history(
-        self, pv_name: str, start: datetime, end: datetime, *, max_points: int | None = None
+        self, pv_name: str, start: datetime, end: datetime, *, max_points: int | None = None,
+        exact_states: int | None = None,
     ) -> ArchiverSeries:
-        return await self._archiver.get_data(pv_name, start, end, max_points=max_points)
+        return await self._archiver.get_data(pv_name, start, end, max_points=max_points, exact_states=exact_states)
 
     def archiver_viewer_url(self, pv_name: str | list[str], start: datetime, end: datetime) -> str | None:
         return self._archiver.viewer_url(pv_name, start, end)

@@ -55,6 +55,7 @@ class _Series:
     lo: np.ndarray
     hi: np.ndarray
     bins_left_out: int = 0
+    state_codes: bool = False
 
 
 @dataclass
@@ -70,8 +71,11 @@ class PlotResult:
 
 
 def _to_series(series: ArchiverSeries) -> _Series:
-    t, v, lo, hi, total = [], [], [], [], 0
+    t, v, lo, hi, total, unknown = [], [], [], [], 0, 0
     for s in series.samples:
+        if s.value is None:  # a bin of state codes, and the appliance did not say which was the last
+            unknown += 1
+            continue
         if not isinstance(s.value, (int, float)) or isinstance(s.value, bool) or not math.isfinite(s.value):
             continue  # waveforms, disconnected/NaN samples
         t.append(s.timestamp.timestamp())
@@ -80,7 +84,8 @@ def _to_series(series: ArchiverSeries) -> _Series:
         hi.append(float(s.max if s.max is not None else s.value))
         total += s.count if s.count is not None else 1
     return _Series(series.pv_name, series.units, series.binned, total,
-                   np.array(t), np.array(v), np.array(lo), np.array(hi), series.bins_left_out)
+                   np.array(t), np.array(v), np.array(lo), np.array(hi), series.bins_left_out + unknown,
+                   series.state_codes)
 
 
 def _num(x: float) -> float | None:
@@ -149,7 +154,8 @@ class PlotService:
         validate(pvs, kind, start, end)
 
         fetched = await asyncio.gather(
-            *(self._archiver.get_data(pv, start, end, max_points=FETCH_POINTS) for pv in pvs)
+            *(self._archiver.get_data(pv, start, end, max_points=FETCH_POINTS, exact_states=FETCH_POINTS)
+              for pv in pvs)
         )
         series = [_to_series(s) for s in fetched]
         empty = [s.pv for s in series if s.t.size == 0]
@@ -201,6 +207,8 @@ class PlotService:
             numbers["stats"][s.pv] = _stats(s.v) | (
                 {"min": _num(float(s.lo.min())), "max": _num(float(s.hi.max()))} if s.binned else {}
             )
+            if s.state_codes:  # the mean of two codes reads as a third
+                numbers["stats"][s.pv] = {k: x for k, x in numbers["stats"][s.pv].items() if k not in ("mean", "std")}
         layout = {"xaxis": {"type": "date", "title": "time (UTC)"}, "yaxis": {"title": units[0] or ""}}
         if len(units) > 1:
             layout["yaxis2"] = {"title": " / ".join(u or "" for u in units[1:]), "overlaying": "y",

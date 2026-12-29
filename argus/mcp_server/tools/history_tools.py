@@ -54,7 +54,8 @@ _GET_HISTORY_SCHEMA = {
             "description": f"Most points to return (default {_DEFAULT_POINTS}). A range with more samples is "
             "down-sampled by the archiver into time bins (mean, min, max, count), so any range - an hour or a "
             f"month - fits. One answer holds at most {_MAX_POINTS_IN_ALL} points, shared by its PVs: for finer "
-            "detail ask for a shorter range, and to show the user a chart call plot_pv_history.",
+            "detail ask for a shorter range, and to show the user a chart call plot_pv_history. A PV that holds "
+            "state codes is not averaged: each change comes with its own time if they fit in one answer.",
         },
     },
     "required": ["pv_name"],
@@ -129,18 +130,20 @@ async def _get_history(arguments: dict[str, Any], ctx: AppContext) -> dict[str, 
     max_chars = _MAX_POINT_CHARS_IN_ALL // pv_count
 
     if not compare:
-        series = await ctx.history_service.get_history(pv_name, start, end, max_points=max_points)
-        payload = _history_payload(series, start, end, max_chars)
+        series = await ctx.history_service.get_history(
+            pv_name, start, end, max_points=max_points, exact_states=_MAX_POINTS_IN_ALL
+        )
+        payload = {"start": _iso(start), "end": _iso(end), **history_payload(series, max_chars)}
     else:
         all_series = await asyncio.gather(
-            *(ctx.history_service.get_history(pv, start, end, max_points=max_points) for pv in [pv_name, *compare])
+            *(ctx.history_service.get_history(pv, start, end, max_points=max_points,
+                                              exact_states=_MAX_POINTS_IN_ALL // pv_count)
+              for pv in [pv_name, *compare])
         )
         payload = {
             "start": _iso(start),
             "end": _iso(end),
-            "series": [{k: v for k, v in _history_payload(s, start, end, max_chars).items()
-                        if k not in ("start", "end")}
-                       for s in all_series],
+            "series": [history_payload(s, max_chars) for s in all_series],
         }
     if max_points < asked_points and any(s.binned for s in ([series] if not compare else all_series)):
         payload["points_reduced"] = (
@@ -292,14 +295,28 @@ _EMPTY_BINS_NOTE = (
 )
 
 
-def _history_payload(series: Any, start: datetime, end: datetime, max_chars: int) -> dict[str, Any]:
+_STATE_CODES_NOTE = (
+    " The PV holds state codes, so there is no mean: last is the code at the end of the bin. A code between min "
+    "and max may never have occurred, and how long each one lasted is not known here: ask for a shorter range."
+)
+
+
+def _bin_times(series: Any) -> tuple[timedelta, str]:
+    """From a bin's timestamp to the time to show, and what to say of it. A model takes a time as a start."""
+    if not series.bin_seconds:
+        return timedelta(0), "bin_middle is the middle of the bin."
+    return timedelta(seconds=series.bin_seconds // 2), (
+        f"A bin starts at bin_start and lasts {series.bin_seconds} s: a change in it happened at some time between "
+        "the two, and only a shorter range tells when."
+    )
+
+
+def history_payload(series: Any, max_chars: int = _MAX_POINT_CHARS_IN_ALL) -> dict[str, Any]:
     """Compact, chart-ready: one row per point, columns named once."""
     samples = series.samples
     payload: dict[str, Any] = {
         "pv_name": series.pv_name,
         "units": series.units,
-        "start": _iso(start),
-        "end": _iso(end),
     }
     if not samples:
         payload.update(mode="empty", point_count=0, points=[],
@@ -308,8 +325,9 @@ def _history_payload(series: Any, start: datetime, end: datetime, max_chars: int
 
     if series.binned:
         # A range answered raw has no bins; a binned reply may still hold a few raw points.
+        half, about_times = _bin_times(series)
         rows = [
-            [_iso(s.timestamp), _num(s.value),
+            [_iso(s.timestamp - half if s.count is not None else s.timestamp), _num(s.value),
              _num(s.min if s.min is not None else s.value),
              _num(s.max if s.max is not None else s.value),
              s.count if s.count is not None else 1]
@@ -320,10 +338,14 @@ def _history_payload(series: Any, start: datetime, end: datetime, max_chars: int
             mode="binned",
             samples_in_range=sum(r[4] for r in rows),
             point_count=len(rows),
-            columns=["time", "mean", "min", "max", "count"],
+            columns=["bin_start" if series.bin_seconds else "bin_middle", "last" if series.state_codes else "mean",
+                     "min", "max", "count"],
             points=rows,
-            note="Each point is a time bin of the archived samples. For a chart, draw mean as the line and "
-            "min..max as a band, so spikes the mean hides stay visible. Times are UTC."
+            note=f"Each point is a time bin of the archived samples. {about_times} "
+            + ("" if series.state_codes else "For a chart, draw mean as the line and min..max as a band, so spikes "
+               "the mean hides stay visible. ")
+            + "Times are UTC."
+            + (_STATE_CODES_NOTE if series.state_codes else "")
             + (_EMPTY_BINS_NOTE if any(r[4] == 0 for r in rows) else ""),
         )
         if series.bins_left_out:
