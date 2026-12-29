@@ -17,6 +17,12 @@ def json_text(value: Any, default: Callable[[Any], Any] | None = None) -> str:
     return _write(plain, "\n")
 
 
+def nested_length(value: Any, depth: int) -> int:
+    """The characters ``value`` takes in ``json_text`` when it is ``depth`` levels down, with its separator."""
+    text = json_text(value)
+    return len(text) + 2 * depth * (text.count("\n") + 1) + 2
+
+
 def _write(value: Any, newline: str) -> str:
     inner = newline + "  "
     if isinstance(value, dict) and value:

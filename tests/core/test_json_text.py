@@ -5,7 +5,7 @@ from datetime import datetime
 
 import pytest
 
-from argus.core.json_text import json_text
+from argus.core.json_text import json_text, nested_length
 
 
 @pytest.mark.parametrize("value", [
@@ -27,3 +27,11 @@ def test_other_types_go_through_default_and_nan_is_refused():
     assert json_text({"at": datetime(2030, 1, 1)}, default=lambda v: v.isoformat()) == '{\n  "at": "2030-01-01T00:00:00"\n}'
     with pytest.raises(ValueError):
         json_text({"a": float("nan")})
+
+
+@pytest.mark.parametrize("value", [{"a": 1, "b": {"c": ["x", "\u00e8"]}}, {"rows": [[1, 2], [3, 4]]}, {}])
+def test_nested_length_is_what_one_more_value_adds(value):
+    def text(n):
+        return json_text({"list": [{"lines": [value] * n}]})
+
+    assert len(text(3)) - len(text(2)) == nested_length(value, 4)

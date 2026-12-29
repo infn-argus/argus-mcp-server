@@ -167,3 +167,62 @@ async def test_hub_answer_is_kept_when_it_has_devices_or_the_fallback_fails():
     listing = await KnowledgeHubInventoryService(hub_client(), fallback=broken).list_inventory(devgroup="cam")
     assert listing.source == "knowledge_hub" and listing.devices == []
     assert "fallback failed: no default repo" in listing.notes[-1]
+
+
+# --- a device with two records ---
+
+
+async def _list(devices, **filters):
+    respx.post(URL).mock(side_effect=FakeHub({"search_objects": _paging_hub(devices)}))
+    return await KnowledgeHubInventoryService(hub_client()).list_inventory(**filters)
+
+
+@respx.mock
+async def test_two_records_of_one_device_are_one_device_with_what_either_states():
+    bare = _device(1, "QUATM002", system=None, geo=None, inventory_url="https://assets.test/7")
+    full = _device(2, "QUATM002")
+    for records in ([bare, full], [full, bare]):
+        listing = await _list([*records, _device(3, "QUATM003")])
+        first, second = listing.devices
+        assert (first.name, second.name) == ("QUATM002", "QUATM003")
+        assert (first.devgroup, first.devfunc, first.geo, first.asset) == ("mag", "QUA", 53.0, "https://assets.test/7")
+        assert first.key_pvs["current_readback"] == "BTF:MAG:DANFYSIK:QUATM002:CURRENT_RB"
+        assert first.link == "[QUATM002](https://hub/assets/u2)"  # the fuller record's page
+        (note,) = listing.notes
+        assert note.startswith("1 of these devices") and "counted once" in note
+
+
+@respx.mock
+async def test_filters_see_what_either_record_states():
+    records = [_device(1, "QUATM002", system=None, geo=None), _device(2, "QUATM002", zones=None)]
+    listing = await _list(records, devgroup="mag", zone="TL")
+    assert [(d.devgroup, d.zones) for d in listing.devices] == [("mag", ["TL"])]
+    # Nothing to say about records of devices that are not in the answer.
+    assert (await _list([*records, _device(3, "VGTB01", system="vac")], devgroup="vac")).notes == []
+
+
+@respx.mock
+async def test_a_record_that_names_more_zones_is_the_same_device():
+    records = [_device(1, "QUATM002", zones=["TL", "TL_end"]), _device(2, "QUATM002", system=None, zones=["TL"])]
+    for order in (records, records[::-1]):
+        (device,) = (await _list(order)).devices
+        assert device.zones == ["TL", "TL_end"] and device.devgroup == "mag"
+
+
+@respx.mock
+async def test_records_that_disagree_are_listed_and_named():
+    records = [_device(1, "QUATM002"), _device(2, "QUATM002", system=None, zones=["BTF1"]), _device(3, "QUATM003")]
+    listing = await _list(records)
+    assert [d.name for d in listing.devices] == ["QUATM002", "QUATM002", "QUATM003"]
+    (note,) = listing.notes
+    assert "one device, not several" in note and note.endswith("QUATM002 (danfysik-1): zones")
+    # A third record that agrees with one of them does not hide the disagreement.
+    listing = await _list([*records, _device(4, "QUATM002")])
+    assert len(listing.devices) == 3 and len(listing.notes) == 2
+
+
+@respx.mock
+async def test_the_same_name_in_other_iocs_or_without_an_ioc_is_another_device():
+    listing = await _list([_device(1, "QUATM002"), _device(3, "QUATM002", ioc="danfysik-2"),
+                           _device(4, "QUATM002", ioc=None), _device(5, "QUATM002", ioc=None)])
+    assert len(listing.devices) == 4 and listing.notes == []

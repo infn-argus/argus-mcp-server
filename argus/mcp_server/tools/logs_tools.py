@@ -7,6 +7,7 @@ from typing import Any
 from argus.core.context import AppContext
 from argus.core.errors import ValidationError
 from argus.core.excerpt import MAX_CHARS, Group, LogLine, group_lines, shorten
+from argus.core.json_text import nested_length
 from argus.core.redact import redact_text
 from argus.mcp_server.tools.registry import ToolDefinition
 
@@ -103,7 +104,10 @@ def _shown_logs(groups: list[Group], query: str | None) -> dict[str, Any]:
             entry["first_time"] = group.first.isoformat(timespec="milliseconds")
             if differences := group.differences():
                 entry["values_that_differ"] = differences
-        size += len(str(entry))
+        size += nested_length(entry, 4)
+        if group.source not in sources:
+            size += nested_length(dict.fromkeys(("namespace", "pod", "container"), "") | {"lines": []}, 2)
+            size += sum(len(name or "") for name in group.source)
         if shown and size > MAX_CHARS:
             break
         sources.setdefault(group.source, []).append(entry)

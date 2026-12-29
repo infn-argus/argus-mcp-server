@@ -19,7 +19,7 @@ from typing import Any
 from argus.core.context import AppContext
 from argus.core.errors import ValidationError
 from argus.core.excerpt import MAX_CHARS
-from argus.core.json_text import json_text
+from argus.core.json_text import json_text, nested_length
 from argus.mcp_server.tools.registry import ToolDefinition
 from argus.services.beamline_inventory_service import DEFAULT_INVENTORY_PATH, BeamlineDevice
 
@@ -145,7 +145,7 @@ def _shown_devices(devices: list[BeamlineDevice]) -> dict[str, Any]:
         "in common, under the IOC that serves them. In key_pvs replace <name> with the device's name to get the "
         "exact PV. For one device's link, position (geo) and documents, call again with name."
     )
-    if len(json_text(groups)) > MAX_CHARS:
+    if nested_length(groups, 1) > MAX_CHARS:
         groups = _device_groups(devices, with_pvs=False)
         note = (
             "Too many devices to show everything about each: all of them are listed by name, grouped by what they "
@@ -155,7 +155,7 @@ def _shown_devices(devices: list[BeamlineDevice]) -> dict[str, Any]:
     shown: list[dict[str, Any]] = []
     size = 0
     for group in groups:
-        size += len(json_text(group))
+        size += nested_length(group, 2)
         if shown and size > MAX_CHARS:
             break
         shown.append(group)

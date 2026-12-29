@@ -28,6 +28,7 @@ rather than returning a short list as if it were complete.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 from argus.core.errors import ArgusError
@@ -80,16 +81,33 @@ class KnowledgeHubInventoryService:
 
         devices: list[BeamlineDevice] = []
         seen: set[str] = set()
+        repeated = 0
+        disagreeing: dict[str, list[str]] = {}
         for ws in workspaces:
             ws_devices, ws_notes = results.get(ws, ([], []))
             notes.extend(ws_notes)
-            for uid, device in ws_devices:
-                # A record shared across workspaces is visible from each of them; list it once.
-                if uid in seen:
-                    continue
-                seen.add(uid)
-                if matches_filters(device, devgroup, devfunc, zone):
-                    devices.append(device)
+            # A record shared across workspaces is visible from each of them; list it once.
+            own = [device for uid, device in ws_devices if uid not in seen]
+            seen.update(uid for uid, _ in ws_devices)
+            # Before the filters: only one of a device's two records may state what they look at.
+            for found in _one_per_device(own):
+                if matches_filters(found.device, devgroup, devfunc, zone):
+                    devices.append(found.device)
+                    repeated += found.records > 1
+                    if found.disagree_on:
+                        disagreeing[f"{found.device.name} ({found.device.ioc_name})"] = found.disagree_on
+        if repeated:
+            notes.append(
+                f"{repeated} of these devices have more than one record in the Knowledge Hub, with the same name and "
+                "IOC. Each device is listed and counted once, so the answer does not change; the records are for the "
+                "hub's maintainers to clean up."
+            )
+        if disagreeing:
+            notes.append(
+                "These devices have records in the Knowledge Hub that disagree, and each record is listed: it is one "
+                "device, not several, and which record is right is not known here. "
+                + "; ".join(f"{name}: {', '.join(on)}" for name, on in disagreeing.items())
+            )
 
         if not devices and self._fallback is not None:
             try:
@@ -169,6 +187,63 @@ class KnowledgeHubInventoryService:
             return uid, attributes if isinstance(attributes, dict) else {}
 
         return dict(await asyncio.gather(*(fetch(uid) for uid in uids)))
+
+
+@dataclass
+class _Found:
+    device: BeamlineDevice
+    records: int = 1
+    # What another record of the same device says differently.
+    disagree_on: list[str] = field(default_factory=list)
+
+
+def _one_per_device(devices: list[BeamlineDevice]) -> list[_Found]:
+    """Each device once.
+
+    A device can be in the hub twice, e.g. with its group in one record and without it in the other. Within an
+    IOC a name belongs to one device, so two records with the same name and IOC are joined - unless they state
+    different things: then both are listed, and marked.
+    """
+    listed: list[_Found] = []
+    places: dict[tuple[str, str], list[_Found]] = {}
+    for device in devices:
+        same = places.setdefault((device.name, device.ioc_name), []) if device.name and device.ioc_name else []
+        for found in same:
+            if not _differences(found.device, device):
+                found.device = _joined(found.device, device)
+                found.records += 1
+                break
+        else:
+            new = _Found(device)
+            for found in same:
+                differences = _differences(found.device, device)
+                found.disagree_on = list(dict.fromkeys(found.disagree_on + differences))
+                new.disagree_on = list(dict.fromkeys(new.disagree_on + differences))
+            same.append(new)
+            listed.append(new)
+    return listed
+
+
+def _stated(device: BeamlineDevice) -> dict[str, Any]:
+    values = {f.name: getattr(device, f.name) for f in fields(device) if f.name != "link"}
+    return {k: v for k, v in values.items() if v not in (None, {}, [], ["ALL"])}
+
+
+def _differences(a: BeamlineDevice, b: BeamlineDevice) -> list[str]:
+    """What both records state, and differently. A record that names more zones than the other agrees with it."""
+    in_a, in_b = _stated(a), _stated(b)
+    return [
+        k for k in in_a if k in in_b and in_a[k] != in_b[k]
+        and not (k == "zones" and (set(in_a[k]) <= set(in_b[k]) or set(in_b[k]) <= set(in_a[k])))
+    ]
+
+
+def _joined(a: BeamlineDevice, b: BeamlineDevice) -> BeamlineDevice:
+    """One device with what either record states, and the link to the fuller one."""
+    in_a, in_b = _stated(a), _stated(b)
+    fuller = b if len(in_b) > len(in_a) else a
+    zones = max(in_a.get("zones", []), in_b.get("zones", []), key=len) or a.zones
+    return replace(fuller, **{**in_a, **in_b, "zones": zones})
 
 
 def _zones(value: Any) -> list[str]:
