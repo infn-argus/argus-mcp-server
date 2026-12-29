@@ -78,6 +78,7 @@ input schemas, enforced by
 | `get_logbook_entry` | Read one logbook entry straight from Olog, by id or hub code (`OLOG-SPARC-1234`) |
 | `update_logbook_entry` | Change an existing logbook entry (as the signed-in user), or add charts to it; Olog keeps the old version |
 | `get_logs` | Search historical application/IOC logs (Elasticsearch) |
+| `search_pod_logs` | Search pod logs (Loki). Similar lines are shown once, with their count and the parts that differ; what was not read or not shown is always stated |
 | `list_iocs` | List IOCs and their Kubernetes pod status |
 | `restart_ioc` | Restart, stop or start an IOC; restart a service (gateway, archiver, olog, ...) |
 | `inspect_pod` | Diagnose a pod (or an IOC's pod): restarts and why, node, Multus networks and IPs, placement, events, per-interface rates/drops (Prometheus), with findings |
@@ -88,7 +89,7 @@ input schemas, enforced by
 | `list_beamline_devices` | Structured device inventory (IOCs, zones, devgroup/devfunc) parsed from a beamline's deploy YAML, or read from the ARGUS Knowledge Hub |
 | `list_knowledge_hub_workspaces` | The ARGUS Knowledge Hub workspaces this server reads from (only when the hub is configured) |
 | `where_is` | Where an object physically is (rack, room, floor, building) and how far others are from it, from the Knowledge Hub, by its hub key; the floor plan with them marked is shown in the chat (only when the hub is configured) |
-| `get_config_history` | Read a beamline config file's current content, git history, or a commit's diff (GitHub/GitLab) |
+| `get_config_history` | Read a beamline config file, its git history, or a commit's diff (GitHub/GitLab). A long file comes back as an outline with line numbers; `search` returns the entries that contain a text, `start_line` a part |
 | `search_knowledge_base` | Search issues/tickets across configured repos for past problems and resolutions (GitHub/GitLab) |
 | `search_snapshots` | Search/browse Phoebus save-and-restore configurations and snapshots (read-only) |
 | `get_snapshot` | Read a save-and-restore configuration's PV list, or a snapshot's saved values (read-only) |
