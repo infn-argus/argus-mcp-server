@@ -10,7 +10,10 @@ from typing import Any
 
 from argus.core.context import AppContext
 from argus.core.errors import ValidationError
+from argus.core.excerpt import MAX_CHARS, outline, read_lines, search_lines
+from argus.core.redact import redact_text
 from argus.mcp_server.tools.registry import ToolDefinition
+from argus.providers.git.models import FileContent, FileDiff
 
 _REPO_URL_DESC = (
     "A git URL, e.g. https://baltig.infn.it/lnf-da-control/epik8s-btf.git (a beamline's own deploy repo) "
@@ -18,6 +21,7 @@ _REPO_URL_DESC = (
 )
 
 _DEFAULT_CONFIG_PATH = "deploy/values.yaml"
+_DEFAULT_LINES = 200
 
 _SEARCH_KB_SCHEMA = {
     "type": "object",
@@ -70,8 +74,24 @@ _CONFIG_HISTORY_SCHEMA = {
                 "so it's always safe to pass literally 'HEAD' for 'the current deployed config', never "
                 "guess a branch name. Use this to read the current beamline inventory (IOCs, devices, "
                 "zones, geo, devgroup/devtype, connection IPs) straight out of a config file like "
-                "deploy/values.yaml."
+                "deploy/values.yaml. A long file comes back as an outline: use search or start_line."
             ),
+        },
+        "search": {
+            "type": "string",
+            "description": (
+                "Return only the parts of the file that contain this text (any case), each with the whole "
+                "entry it belongs to and its line numbers: a device or IOC name, an IP, a port. The best way "
+                "to read a long config file. Uses the current version unless ref is given."
+            ),
+        },
+        "start_line": {
+            "type": "integer",
+            "description": "Read the file from this line on (or search from it on). Line numbers are in the outline.",
+        },
+        "max_lines": {
+            "type": "integer",
+            "description": f"With start_line: how many lines to read. Defaults to {_DEFAULT_LINES}.",
         },
     },
     "required": [],
@@ -89,6 +109,15 @@ async def _search_knowledge_base(arguments: dict[str, Any], ctx: AppContext) -> 
     return {"issues": [dataclasses.asdict(i) for i in issues]}
 
 
+def _positive(arguments: dict[str, Any], name: str) -> int | None:
+    value = arguments.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValidationError(f"{name} must be a whole number from 1.")
+    return value
+
+
 async def _get_config_history(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
     repo = arguments.get("repo")
     if repo is not None and not isinstance(repo, str):
@@ -96,20 +125,101 @@ async def _get_config_history(arguments: dict[str, Any], ctx: AppContext) -> dic
     path = arguments.get("path") or _DEFAULT_CONFIG_PATH
     if not isinstance(path, str):
         raise ValidationError("path must be a string.")
+    search = arguments.get("search") or None
+    if search is not None and (not isinstance(search, str) or not search.strip()):
+        raise ValidationError("search must be the text to look for.")
+    start_line = _positive(arguments, "start_line")
+    max_lines = _positive(arguments, "max_lines")
 
     commit_sha = arguments.get("commit_sha")
     if commit_sha:
         diff = await ctx.knowledge_service.get_commit_diff(repo, commit_sha)
-        return {"commit_sha": commit_sha, "diff": [dataclasses.asdict(d) for d in diff]}
+        return _shown_diff(commit_sha, diff)
 
     ref = arguments.get("ref")
-    if ref:
-        file = await ctx.knowledge_service.get_file(repo, path, ref)
-        return dataclasses.asdict(file)
+    if ref or search or start_line or max_lines:
+        file = await ctx.knowledge_service.get_file(repo, path, ref or "HEAD")
+        return _shown_file(file, search.strip() if search else None, start_line, max_lines)
 
     limit = arguments.get("limit", 20)
     history = await ctx.knowledge_service.get_config_history(repo, path, limit=limit)
     return {"history": [dataclasses.asdict(c) for c in history]}
+
+
+def _shown_file(
+    file: FileContent, search: str | None, start_line: int | None, max_lines: int | None
+) -> dict[str, Any]:
+    """The whole file when it is short; otherwise what was asked for, or an outline to ask from."""
+    # Hidden before cutting: a private key whose first line is left out would not be recognised. It also
+    # keeps search from telling whether a guessed password is in the file.
+    text = redact_text(file.content)
+    total = len(text.splitlines())
+    result: dict[str, Any] = {"repo": file.repo, "path": file.path, "ref": file.ref, "sha": file.sha}
+    if start_line and start_line > max(total, 1):
+        raise ValidationError(f"start_line is {start_line}, but the file has {total} lines.")
+
+    if search:
+        found = search_lines(text, search, start_line or 1)
+        whole = "the whole file" if not start_line or start_line == 1 else f"line {start_line} to the end"
+        result |= {"search": search, "searched": f"{whole} ({total} lines in all)", "matching_lines": found.matches}
+        if not found.matches:
+            return result | {"note": f"No line contains this text in {whole}. Names may be spelled differently here."}
+        result["content"] = found.text
+        if found.next_start_line:
+            result |= {
+                "matching_lines_shown": found.shown,
+                "next_start_line": found.next_start_line,
+                "note": "Not all matches are shown. Use a more precise search, or repeat it with start_line = "
+                        "next_start_line for the rest.",
+            }
+        return result
+
+    if start_line or max_lines:
+        first = start_line or 1
+        part, last = read_lines(text, first, max_lines or _DEFAULT_LINES)
+        result |= {"content": part, "lines_shown": f"{first}-{last} of {total}"}
+        if last < total:
+            result["next_start_line"] = last + 1
+        return result
+
+    if len(text) <= MAX_CHARS:
+        return result | {"content": text}
+
+    headings, complete = outline(text)
+    return result | {
+        "outline": headings,
+        "total_lines": total,
+        "note": (
+            f"This file is too long to show ({total} lines, {len(text)} characters). This is only an outline of it, "
+            f"as 'line number| text'{'' if complete else ', and the outline itself is cut'}; what it does not "
+            "list may still be in the file. Call again with search='<device, IOC, IP...>' for the entries that "
+            "contain it, or with start_line for a part."
+        ),
+    }
+
+
+def _shown_diff(commit_sha: str, diff: list[FileDiff]) -> dict[str, Any]:
+    """The changes of a commit, cut to what fits, with the files whose changes are not all there."""
+    left = MAX_CHARS
+    files = []
+    cut = []
+    for change in diff:
+        entry = dataclasses.asdict(change)
+        patch = redact_text(change.patch or "")
+        if len(patch) > left:
+            entry["patch"] = patch[: patch.rfind("\n", 0, left) + 1] if left else ""
+            cut.append(change.path)
+        elif change.patch is not None:
+            entry["patch"] = patch
+        left = max(0, left - len(patch))
+        files.append(entry)
+    result: dict[str, Any] = {"commit_sha": commit_sha, "diff": files}
+    if cut:
+        result["note"] = (
+            f"Too long to show: the changes of {', '.join(cut[:20])}{' and others' if len(cut) > 20 else ''} are "
+            "cut or left out. To see how a file was after this commit, read it with ref = this commit and search."
+        )
+    return result
 
 
 TOOLS = [
@@ -127,8 +237,10 @@ TOOLS = [
             "static beamline metadata: IOCs, devices, zones, connection details (IPs, ports, servers), "
             "geo coordinates, asset/documentation links, and other per-device/per-IOC configuration. "
             "Both repo and path are optional and default to THIS beamline's own deploy repo and "
-            f"'{_DEFAULT_CONFIG_PATH}' — call with no arguments (or just ref='HEAD') for 'read this "
-            "beamline's own current config', which is almost always what's wanted; only pass repo "
+            f"'{_DEFAULT_CONFIG_PATH}'. To read one device or IOC in it, pass search='<its name>': you get "
+            "its whole entry. ref='HEAD' alone returns a short file whole and a long one as an outline with "
+            "line numbers, to read further with search or start_line; no arguments at all return the list of "
+            "commits. Never say that something is not configured from an outline: search for it. Only pass repo "
             "explicitly to look at a *different* repo (e.g. the shared ioc-chart template repo). For "
             "narrative, non-structured context deploy/values.yaml can't carry — what this beamline is "
             "for, PV/terminology conventions, who to contact, common operational procedures, safety "
