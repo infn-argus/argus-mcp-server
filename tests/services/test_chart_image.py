@@ -14,7 +14,7 @@ T0 = datetime(2026, 11, 26, 8, tzinfo=timezone.utc)
 class _Archive:
     """PV "BIN..." comes back binned (min/max band), in another unit: a second y axis."""
 
-    async def get_data(self, pv, start, end, max_points=0):
+    async def get_data(self, pv, start, end, max_points=0, exact_states=None):
         binned = pv.startswith("BIN")
         samples = []
         for i in range(240):

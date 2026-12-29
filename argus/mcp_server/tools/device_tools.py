@@ -10,7 +10,9 @@ from typing import Any
 
 from argus.core.context import AppContext
 from argus.core.errors import ValidationError
+from argus.mcp_server.tools.history_tools import history_payload
 from argus.mcp_server.tools.registry import ToolDefinition
+from argus.providers.archiver.models import ArchiverSeries
 
 _DEVICE_NAME_SCHEMA = {
     "type": "object",
@@ -57,7 +59,10 @@ async def _device_status(arguments: dict[str, Any], ctx: AppContext) -> dict[str
 async def _diagnose_device(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
     device_name = _require_device_name(arguments)
     report = await ctx.diagnostics_service.diagnose_device(device_name)
-    return dataclasses.asdict(report)
+    payload = dataclasses.asdict(report)
+    if isinstance(report.history.data, ArchiverSeries):
+        payload["history"]["data"] = history_payload(report.history.data)
+    return payload
 
 
 async def _beamline_status(arguments: dict[str, Any], ctx: AppContext) -> dict[str, Any]:

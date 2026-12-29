@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 import respx
 
 from argus.core.request_context import caller_token_scope
@@ -102,9 +103,10 @@ async def test_get_history_asks_the_archiver_to_downsample_and_returns_bins(app_
     assert payload["status"] == "success"
     assert (payload["mode"], payload["units"], payload["point_count"], payload["samples_in_range"]) == (
         "binned", "A", 2, 462)
-    assert payload["columns"] == ["time", "mean", "min", "max", "count"]
-    # 6 significant digits, UTC ISO times
-    assert payload["points"][0] == ["2026-11-26T12:40:48Z", -0.00207418, -0.00256, -0.00162, 232]
+    assert payload["columns"] == ["bin_start", "mean", "min", "max", "count"]
+    # 6 significant digits, UTC ISO times; the archiver gives the middle of a bin (12:40:48), the answer its start
+    assert payload["points"][0] == ["2026-11-26T12:38:24Z", -0.00207418, -0.00256, -0.00162, 232]
+    assert "lasts 288 s" in payload["note"]
     assert payload["summary"] == {"min": -0.00256, "max": -0.00162, "first": -0.00207418, "last": -0.00201}
     assert payload["viewer_url"] == (
         "http://archiver.test/retrieval/ui/viewer/archViewer.html?pv=GUNQUA01:CURRENT_RB"
@@ -383,3 +385,125 @@ async def test_plot_says_when_bins_could_not_be_checked(app_context):
     response = await _plot(app_context, {"pvs": ["LAB:VAC:G1:PRES"], "kind": "trend"})
     payload = json.loads(response[0].text)
     assert payload["pvs"][0]["bins_left_out"] == 3
+
+
+# --- PVs that hold the codes of a state ---
+
+# A supply that is on (1), loses its connection (5) twice for two seconds and then stays without it.
+_SUPPLY_ON = 1900000000
+_CODES = [(_SUPPLY_ON + after, code)
+          for after, code in ((100, 1), (9000, 5), (9002, 1), (20000, 5), (20002, 1), (31000, 5))]
+
+
+def _supply(raw=None, last=(1, 1, 1, 1, 5, 5), units=None):
+    """Six bins of 7200 s. The two with an interruption have the mean 3, which looks like a third state."""
+    stats = [[1, 0, 1, 1, 1], [3, 2, 1, 5, 2], [3.5, 2, 1, 5, 2], [1, 0, 1, 1, 1], [5, 0, 5, 5, 1], [4.5, 1, 1, 5, 9]]
+
+    def answer(request):
+        pv = request.url.params["pv"]
+        if pv.startswith("optimized_"):
+            bins = stats
+        elif pv.startswith("optimLastSample_"):
+            if last is None:
+                return httpx.Response(404)
+            bins = [[*b, code] for b, code in zip(stats, last)]
+        elif isinstance(raw, httpx.Response):
+            return raw
+        else:
+            return httpx.Response(200, json=[{"meta": {}, "data": [
+                {"secs": s, "nanos": 0, "val": v, "severity": 0} for s, v in (raw or _CODES)]}])
+        return httpx.Response(200, json=[{"meta": {"EGU": units} if units else {}, "data": [
+            {"secs": _SUPPLY_ON + 3600 + 7200 * n, "nanos": 0, "val": b} for n, b in enumerate(bins)]}])
+
+    return respx.get(_ARCHIVER).mock(side_effect=answer)
+
+
+def _asked(route):
+    return [c.request.url.params["pv"].split("(")[0] for c in route.calls]
+
+
+@respx.mock
+async def test_get_history_of_a_state_gives_each_change_at_its_own_time(app_context):
+    _supply()
+    payload = await _history(app_context, {"pv_name": "LAB:PS1:STATE", "max_points": 10})
+    assert payload["mode"] == "raw" and payload["columns"] == ["time", "value"]
+    assert [row[1] for row in payload["points"]] == [1, 5, 1, 5, 1, 5]
+    assert payload["points"][1][0] == "2030-03-17T20:16:40Z" and payload["points"][2][0] == "2030-03-17T20:16:42Z"
+
+
+@respx.mock
+async def test_get_history_of_a_state_with_too_many_changes_gives_no_mean(app_context, monkeypatch):
+    monkeypatch.setattr("argus.mcp_server.tools.history_tools._MAX_POINTS_IN_ALL", 5)
+    route = _supply()
+    payload = await _history(app_context, {"pv_name": "LAB:PS1:STATE", "max_points": 10})
+    assert _asked(route)[-1].startswith("optimLastSample_") and "LAB:PS1:STATE" not in _asked(route)  # not all of them
+    assert payload["columns"] == ["bin_start", "last", "min", "max", "count"]
+    assert [row[1:4] for row in payload["points"]] == [[1, 1, 1], [1, 1, 5], [1, 1, 5], [1, 1, 1], [5, 5, 5], [5, 1, 5]]
+    assert "no mean" in payload["note"] and "draw mean" not in payload["note"]
+
+
+@respx.mock
+@pytest.mark.parametrize("raw", [httpx.Response(500), httpx.Response(200, json=[]), httpx.Response(200, text="<html>")])
+async def test_get_history_of_a_state_without_its_changes_falls_back_to_bins(app_context, raw):
+    _supply(raw=raw)
+    payload = await _history(app_context, {"pv_name": "LAB:PS1:STATE"})
+    assert payload["columns"][1] == "last" and [row[1] for row in payload["points"]] == [1, 1, 1, 1, 5, 5]
+
+
+@respx.mock
+async def test_get_history_never_invents_the_last_code(app_context):
+    _supply(raw=httpx.Response(500), last=None)
+    payload = await _history(app_context, {"pv_name": "LAB:PS1:STATE"})
+    assert [row[1] for row in payload["points"]] == [1, None, None, 1, 5, None]
+
+
+@respx.mock
+async def test_get_history_keeps_the_mean_of_a_quantity_with_whole_numbers(app_context):
+    route = _supply(units="Hz")
+    payload = await _history(app_context, {"pv_name": "LAB:CAM1:RATE"})
+    assert payload["columns"][1] == "mean" and payload["points"][1][1] == 3 and route.call_count == 1
+
+
+@respx.mock
+async def test_get_history_compares_a_state_within_its_share_of_the_answer(app_context):
+    _supply()
+    payload = await _history(app_context, {"pv_name": "LAB:PS1:STATE", "compare_with": ["LAB:PS2:STATE"]})
+    assert [s["mode"] for s in payload["series"]] == ["raw", "raw"]
+    assert "start" in payload and "start" not in payload["series"][0]
+
+
+@respx.mock
+async def test_get_history_with_one_bin_says_that_its_time_is_the_middle(app_context):
+    _archiver_answers([_bin(1795696848, 2.5, 1.0, 4.5, 10)])
+    payload = await _history(app_context, {"pv_name": "A"})
+    assert payload["columns"][0] == "bin_middle" and payload["points"][0][0] == "2026-11-26T12:40:48Z"
+    assert "middle of the bin" in payload["note"] and "bin_start" not in payload["note"]
+
+
+@respx.mock
+async def test_plot_draws_only_codes_that_occurred(app_context, monkeypatch):
+    monkeypatch.setattr("argus.services.plot_service.FETCH_POINTS", 5)
+    _supply()
+    response = await _plot(app_context, {"pvs": ["LAB:PS1:STATE"], "kind": "trend"})
+    payload, page = json.loads(response[0].text), response[1].resource.text
+    stats = payload["stats"]["LAB:PS1:STATE"]
+    assert "mean" not in stats and "std" not in stats and (stats["min"], stats["max"], stats["last"]) == (1, 5, 5)
+    assert "3.5" not in page and "bins_left_out" not in payload["pvs"][0]
+
+
+@respx.mock
+async def test_plot_says_where_the_code_is_not_known(app_context, monkeypatch):
+    monkeypatch.setattr("argus.services.plot_service.FETCH_POINTS", 5)
+    _supply(last=None)
+    response = await _plot(app_context, {"pvs": ["LAB:PS1:STATE"], "kind": "trend"})
+    payload = json.loads(response[0].text)
+    assert payload["pvs"][0]["bins_left_out"] == 3 and "3.5" not in response[1].resource.text
+
+
+@respx.mock
+async def test_diagnose_device_shows_the_same_history_as_a_trend(app_context):
+    app_context.archiver._settings.base_url = "http://archiver.test"
+    _supply()
+    response = await build_registry().dispatch("diagnose_device", {"device_name": "QF12:CURRENT"}, app_context)
+    history = json.loads(response[0].text)["history"]
+    assert history["status"] == "ok" and [row[1] for row in history["data"]["points"]] == [1, 5, 1, 5, 1, 5]

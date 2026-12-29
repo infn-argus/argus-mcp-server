@@ -132,7 +132,8 @@ class DiagnosticsService:
         if device.primary_pv:
             # A trend for context, not every sample: a busy PV logs thousands an hour.
             tasks["history"] = self._archiver.get_data(
-                device.primary_pv, now - history_window, now, max_points=_DIAGNOSE_HISTORY_POINTS, timeout=timeout
+                device.primary_pv, now - history_window, now, max_points=_DIAGNOSE_HISTORY_POINTS,
+                exact_states=_DIAGNOSE_HISTORY_POINTS, timeout=timeout,
             )
         else:
             pre_skipped["history"] = skipped("archiver", "device has no primary PV")

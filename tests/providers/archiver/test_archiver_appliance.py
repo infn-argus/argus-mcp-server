@@ -5,6 +5,7 @@ import pytest
 import respx
 
 from argus.config.settings import ArchiverSettings
+from argus.providers.archiver import archiver_appliance
 from argus.providers.archiver.archiver_appliance import ArchiverApplianceProvider
 from argus.providers.archiver.exceptions import ArchiverQueryError, ArchiverUnavailableError, ArchiverUnconfiguredError
 
@@ -162,3 +163,64 @@ async def test_the_second_request_does_not_outlive_the_time_given():
     route = _appliance([_VACUUM, _RISE, _RISE], AssertionError("no time left"))
     series = await _bins(timeout=0.4)
     assert route.call_count == 1 and series.bins_left_out == 1
+
+
+# --- codes of a state are not averaged, for those who ask ---
+
+
+@pytest.mark.parametrize("bins, units, states", [
+    ([[1, 0, 1, 1, 1], [3, 2, 1, 5, 2]], None, True),
+    ([[1, 0, 1, 1, 1], [3, 2, 1, 5, 2]], "Hz", False),         # a quantity
+    ([[1, 0, 1, 1, 1], [900, 2, 0, 5000, 2]], None, False),    # a counter
+    ([[1, 0, 1, 1, 1], [3, 2, 1, 5.5, 2]], None, False),       # not whole numbers
+    ([[1, 0, 1, 1, 1], [0, 2, -1, 1, 2]], None, False),
+    ([[1, 0, 1, 1, 1], [5, 0, 5, 5, 2]], None, False),         # no bin has two codes: nothing was averaged
+    ([[1, 0, 1, 1, 1], [float("nan"), 0, float("nan"), 5, 2]], None, False),
+    ([[1, 0, 1, 1, 1], "off"], None, False),
+])
+def test_which_bins_average_codes_of_a_state(bins, units, states):
+    points = [{"secs": n, "val": v} for n, v in enumerate(bins)]
+    assert archiver_appliance._averages_state_codes(points, units) is states
+
+
+@respx.mock
+async def test_without_exact_states_the_bins_stay_as_the_appliance_gives_them():
+    # The nightly reports read the archive this way.
+    route = respx.get("http://archiver.test/retrieval/data/getData.json").mock(return_value=httpx.Response(
+        200, json=[{"data": [{"secs": 3600, "val": [1, 0, 1, 1, 1]}, {"secs": 10800, "val": [3, 2, 1, 5, 2]}]}]))
+    series = await _bins()
+    assert [s.value for s in series.samples] == [1, 3] and not series.state_codes and route.call_count == 1
+    assert series.bin_seconds == 7200 and series.samples[0].timestamp.timestamp() == 3600
+
+
+@respx.mock
+async def test_the_changes_of_a_state_are_not_asked_when_the_time_is_up():
+    route = respx.get("http://archiver.test/retrieval/data/getData.json").mock(return_value=httpx.Response(
+        200, json=[{"data": [{"secs": 3600, "val": [1, 0, 1, 1, 1]}, {"secs": 10800, "val": [3, 2, 1, 5, 2]}]}]))
+    series = await _bins(exact_states=100, timeout=0.4)
+    assert route.call_count == 1 and series.state_codes and [s.value for s in series.samples] == [1, None]
+
+
+@respx.mock
+async def test_bin_seconds_does_not_count_the_bins_left_out():
+    _appliance([_VACUUM, _RISE, _RISE, _RISE, [5.0, 0.0, 5.0, 5.0, 1.0]], httpx.Response(404))
+    series = await _bins()
+    assert series.bins_left_out == 2 and series.bin_seconds == 7200
+
+
+@respx.mock
+async def test_bin_seconds_is_the_shortest_step():
+    respx.get("http://archiver.test/retrieval/data/getData.json").mock(return_value=httpx.Response(200, json=[{
+        "data": [{"secs": s, "val": [s, 1, 0.5, 9.5, 7]} for s in (3600, 18000, 25200)]}]))
+    assert (await _bins()).bin_seconds == 7200
+
+
+@respx.mock
+async def test_the_changes_of_a_state_are_not_asked_when_their_number_is_not_known():
+    # Identical bins that could not be checked may hold any number of samples.
+    toggles = [3.0, 2.0, 1.0, 5.0, 2.0]
+    route = respx.get("http://archiver.test/retrieval/data/getData.json").mock(side_effect=lambda request: (
+        httpx.Response(200, json=[{"data": [{"secs": 7200 * n, "val": toggles} for n in range(3)]}])
+        if request.url.params["pv"].startswith("optimized_") else httpx.Response(404)))
+    series = await _bins(exact_states=100)
+    assert series.bins_left_out == 2 and "LAB:VAC:G1:PRES" not in [c.request.url.params["pv"] for c in route.calls]
