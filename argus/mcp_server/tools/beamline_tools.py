@@ -12,14 +12,23 @@ the hub's workspace/link fields), built by tools(source) at registry time.
 from __future__ import annotations
 
 import dataclasses
+import re
+from collections import Counter
 from typing import Any
 
 from argus.core.context import AppContext
 from argus.core.errors import ValidationError
+from argus.core.excerpt import MAX_CHARS
+from argus.core.json_text import json_text
 from argus.mcp_server.tools.registry import ToolDefinition
-from argus.services.beamline_inventory_service import DEFAULT_INVENTORY_PATH
+from argus.services.beamline_inventory_service import DEFAULT_INVENTORY_PATH, BeamlineDevice
 
 _INVENTORY_SOURCES = ("yaml", "knowledge_hub")
+
+_LONG_LIST_DESC = (
+    "A long list comes back as device_groups: every device by name under its IOC, with key_pvs written once "
+    "per group and <name> in place of the device's name; call again with name for all the fields of one device."
+)
 
 _REPO_URL_DESC = (
     "Optional - defaults to this beamline's own configured repo (GIT_DEFAULT_REPOS) when omitted, "
@@ -59,6 +68,11 @@ _LIST_DEVICES_SCHEMA = {
             ),
         },
         "zone": {"type": "string", "description": "Filter by zone, e.g. 'BTF1', 'BTF2', 'LINAC'."},
+        "name": {
+            "type": "string",
+            "description": "Only devices whose name contains this text (any case). Use it to get everything about "
+            "one device after a list that came back short.",
+        },
     },
     "required": [],
 }
@@ -73,7 +87,7 @@ _HUB_LIST_DEVICES_SCHEMA = {
                 "Omit to list every workspace this server asks in, which is correct for almost every call."
             ),
         },
-        **{k: v for k, v in _LIST_DEVICES_SCHEMA["properties"].items() if k in ("devgroup", "devfunc", "zone")},
+        **{k: v for k, v in _LIST_DEVICES_SCHEMA["properties"].items() if k in ("devgroup", "devfunc", "zone", "name")},
     },
     "required": [],
 }
@@ -88,6 +102,10 @@ async def _list_beamline_devices(arguments: dict[str, Any], ctx: AppContext) -> 
     if workspace is not None and not isinstance(workspace, str):
         raise ValidationError("workspace must be a string.")
 
+    name = arguments.get("name")
+    if name is not None and not isinstance(name, str):
+        raise ValidationError("name must be a string.")
+
     listing = await ctx.beamline_inventory_service.list_inventory(
         repo,
         path=arguments.get("path", DEFAULT_INVENTORY_PATH),
@@ -97,11 +115,10 @@ async def _list_beamline_devices(arguments: dict[str, Any], ctx: AppContext) -> 
         zone=arguments.get("zone"),
         workspace=workspace,
     )
-    result: dict[str, Any] = {
-        "source": listing.source,
-        "device_count": len(listing.devices),
-        "devices": [_device_dict(d) for d in listing.devices],
-    }
+    devices = listing.devices
+    if name and name.strip():
+        devices = [d for d in devices if name.strip().lower() in d.name.lower()]
+    result: dict[str, Any] = {"source": listing.source, "device_count": len(devices), **_shown_devices(devices)}
     if listing.notes:
         result["notes"] = listing.notes
     return result
@@ -116,6 +133,71 @@ def _device_dict(device: Any) -> dict[str, Any]:
     return data
 
 
+def _shown_devices(devices: list[BeamlineDevice]) -> dict[str, Any]:
+    """Everything about each device when that fits; otherwise every device by name, grouped by what they share."""
+    detail = {"devices": [_device_dict(d) for d in devices]}
+    if len(json_text(detail)) <= MAX_CHARS:
+        return detail
+
+    groups = _device_groups(devices, with_pvs=True)
+    note = (
+        "Too many devices to show everything about each: all of them are listed by name, grouped by what they have "
+        "in common, under the IOC that serves them. In key_pvs replace <name> with the device's name to get the "
+        "exact PV. For one device's link, position (geo) and documents, call again with name."
+    )
+    if len(json_text(groups)) > MAX_CHARS:
+        groups = _device_groups(devices, with_pvs=False)
+        note = (
+            "Too many devices to show everything about each: all of them are listed by name, grouped by what they "
+            "have in common, under the IOC that serves them. Their PVs are left out: to get them, call again with "
+            "devgroup, devfunc, zone or name. Do not guess a PV name."
+        )
+    shown: list[dict[str, Any]] = []
+    size = 0
+    for group in groups:
+        size += len(json_text(group))
+        if shown and size > MAX_CHARS:
+            break
+        shown.append(group)
+    result: dict[str, Any] = {"device_groups": shown, "note": note}
+    if left := groups[len(shown):]:
+        kinds: Counter[str] = Counter()
+        for group in left:
+            kinds[str(group.get("devgroup") or "no devgroup")] += group["count"]
+        result["note"] = note.replace("all of them are listed", "those in device_groups are listed")
+        result["not_shown"] = {
+            "devices": sum(kinds.values()),
+            "by_devgroup": dict(kinds),
+            "note": "These devices exist and are not listed here: call again with devgroup, devfunc or zone.",
+        }
+    return result
+
+
+def _device_groups(devices: list[BeamlineDevice], *, with_pvs: bool) -> list[dict[str, Any]]:
+    """The devices with the same group, function, type, zones and PV names (but for the device's own name)."""
+    groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for device in devices:
+        pvs = _pv_patterns(device) if with_pvs else {}
+        key = (device.workspace, device.devgroup, device.devfunc, device.devtype, tuple(device.zones or ()),
+               tuple(sorted(pvs.items())))
+        group = groups.get(key)
+        if group is None:
+            common = {"workspace": device.workspace, "devgroup": device.devgroup, "devfunc": device.devfunc,
+                      "devtype": device.devtype, "zones": device.zones, "key_pvs": pvs}
+            group = groups[key] = {**{k: v for k, v in common.items() if v}, "count": 0, "names_by_ioc": {}}
+        group["count"] += 1
+        group["names_by_ioc"].setdefault(device.ioc_name, []).append(device.name)
+    return list(groups.values())
+
+
+def _pv_patterns(device: BeamlineDevice) -> dict[str, str]:
+    """key_pvs with the device's name, where it is a whole part of the PV name, written as <name>."""
+    if not device.name:
+        return dict(device.key_pvs)
+    own = re.compile(rf"(?<![^:]){re.escape(device.name)}(?![^:])")
+    return {role: own.sub("<name>", pv) for role, pv in device.key_pvs.items()}
+
+
 _KEY_PVS_DESC = (
     "Each device also includes "
     "key_pvs: a role -> exact PV name map for that device type's important setpoint/readback PVs "
@@ -123,7 +205,7 @@ _KEY_PVS_DESC = (
     "state_readback) — for 'what's the current/status of this power supply' questions, read the "
     "PV name straight from key_pvs and call get_pv/get_pv_value on it directly; do not guess or "
     "search for the PV name. key_pvs is empty for device types with no registered convention yet. "
-    "Filter with devgroup/devfunc/zone, or omit them to list everything."
+    "Filter with devgroup/devfunc/zone, or omit them to list everything. " + _LONG_LIST_DESC
 )
 
 _HUB_DESCRIPTION = (
@@ -188,7 +270,7 @@ _YAML_DESCRIPTION = (
     "state_readback) — for 'what's the current/status of this power supply' questions, read the "
     "PV name straight from key_pvs and call get_pv/get_pv_value on it directly; do not guess or "
     "search for the PV name. key_pvs is empty for device types with no registered convention yet. "
-    "Filter with devgroup/devfunc/zone, or omit them to list everything. For raw file content, "
+    "Filter with devgroup/devfunc/zone, or omit them to list everything. " + _LONG_LIST_DESC + " For raw file content, "
     "history, or metadata this doesn't model (asset links, IOC-level params, template names), use "
     "get_config_history instead."
 )

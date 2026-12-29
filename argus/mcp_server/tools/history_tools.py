@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from argus.core.context import AppContext
 from argus.core.errors import ValidationError
+from argus.core.excerpt import shorten
 from mcp.types import EmbeddedResource, TextResourceContents
 
 from argus.mcp_server.tools.registry import ATTACHMENTS_KEY, ToolDefinition
@@ -23,6 +25,14 @@ _MIN_POINTS = 10
 _MAX_POINTS = 2000
 
 _MAX_COMPARE = 5
+
+# What one answer may carry, shared by its PVs: every point stays in the conversation and is read again at
+# each step. A bin keeps the min and max of its samples, so fewer points hide no spike.
+_MAX_POINTS_IN_ALL = 360
+# For what the archiver cannot down-sample (texts, waveforms), it returns every sample.
+_MAX_POINT_CHARS_IN_ALL = 30_000
+_MAX_ALARM_POINTS = 50
+_MAX_ELEMENTS = 10
 
 _GET_HISTORY_SCHEMA = {
     "type": "object",
@@ -43,7 +53,8 @@ _GET_HISTORY_SCHEMA = {
             "maximum": _MAX_POINTS,
             "description": f"Most points to return (default {_DEFAULT_POINTS}). A range with more samples is "
             "down-sampled by the archiver into time bins (mean, min, max, count), so any range - an hour or a "
-            "month - fits. Raise it only for a finer chart.",
+            f"month - fits. One answer holds at most {_MAX_POINTS_IN_ALL} points, shared by its PVs: for finer "
+            "detail ask for a shorter range, and to show the user a chart call plot_pv_history.",
         },
     },
     "required": ["pv_name"],
@@ -113,10 +124,13 @@ async def _get_history(arguments: dict[str, Any], ctx: AppContext) -> dict[str, 
     ):
         raise ValidationError(f"compare_with must be a list of at most {_MAX_COMPARE} PV names.")
     compare = [p for p in dict.fromkeys(compare) if p != pv_name]
+    pv_count = 1 + len(compare)
+    asked_points, max_points = max_points, min(max_points, _MAX_POINTS_IN_ALL // pv_count)
+    max_chars = _MAX_POINT_CHARS_IN_ALL // pv_count
 
     if not compare:
         series = await ctx.history_service.get_history(pv_name, start, end, max_points=max_points)
-        payload = _history_payload(series, start, end)
+        payload = _history_payload(series, start, end, max_chars)
     else:
         all_series = await asyncio.gather(
             *(ctx.history_service.get_history(pv, start, end, max_points=max_points) for pv in [pv_name, *compare])
@@ -124,9 +138,16 @@ async def _get_history(arguments: dict[str, Any], ctx: AppContext) -> dict[str, 
         payload = {
             "start": _iso(start),
             "end": _iso(end),
-            "series": [{k: v for k, v in _history_payload(s, start, end).items() if k not in ("start", "end")}
+            "series": [{k: v for k, v in _history_payload(s, start, end, max_chars).items()
+                        if k not in ("start", "end")}
                        for s in all_series],
         }
+    if max_points < asked_points and any(s.binned for s in ([series] if not compare else all_series)):
+        payload["points_reduced"] = (
+            f"At most {max_points} points per PV instead of {asked_points}, to keep the answer short. The min and "
+            "max of each bin are exact, the time of a change is known only to its bin: for finer detail ask "
+            "again with a shorter range."
+        )
     viewer = ctx.history_service.archiver_viewer_url([pv_name, *compare], start, end)
     if viewer:
         payload["viewer_url"] = viewer
@@ -241,15 +262,30 @@ async def _plot_pv_history(arguments: dict[str, Any], ctx: AppContext) -> dict[s
 
 
 def _num(value: Any) -> Any:
-    """Round to 6 significant digits: archiver floats carry noise digits that only cost tokens."""
+    """Round to 6 significant digits: archiver floats carry noise digits that only cost tokens. Of a waveform,
+    the first elements and how many there are."""
+    if isinstance(value, list):
+        more = [f"... {len(value)} elements in all"] if len(value) > _MAX_ELEMENTS else []
+        return [_num(v) for v in value[:_MAX_ELEMENTS]] + more
+    if isinstance(value, str):
+        return shorten(value)
     return float(f"{value:.6g}") if isinstance(value, float) else value
+
+
+def _newest_that_fit(rows: list[list[Any]], max_chars: int) -> list[list[Any]]:
+    size = 0
+    for n, row in enumerate(reversed(rows)):
+        size += len(json.dumps(row)) + 8
+        if n and size > max_chars:
+            return rows[-n:]
+    return rows
 
 
 def _iso(ts: datetime) -> str:
     return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _history_payload(series: Any, start: datetime, end: datetime) -> dict[str, Any]:
+def _history_payload(series: Any, start: datetime, end: datetime, max_chars: int) -> dict[str, Any]:
     """Compact, chart-ready: one row per point, columns named once."""
     samples = series.samples
     payload: dict[str, Any] = {
@@ -297,7 +333,9 @@ def _history_payload(series: Any, start: datetime, end: datetime) -> dict[str, A
         lows = highs = [r[1] for r in rows if isinstance(r[1], (int, float))]
         alarms = [[_iso(s.timestamp), s.severity] for s in samples if s.severity]
         if alarms:
-            payload["alarm_points"] = alarms[:50]
+            payload["alarm_points"] = alarms[:_MAX_ALARM_POINTS]
+            if len(alarms) > _MAX_ALARM_POINTS:
+                payload["alarm_points_note"] = f"Only the first {_MAX_ALARM_POINTS} of {len(alarms)} are listed."
 
     if lows and highs:
         payload["summary"] = {
@@ -306,6 +344,14 @@ def _history_payload(series: Any, start: datetime, end: datetime) -> dict[str, A
             "first": rows[0][1],
             "last": rows[-1][1],
         }
+    shown = _newest_that_fit(rows, max_chars)
+    if len(shown) < len(rows):
+        payload.update(
+            points=shown,
+            point_count=len(shown),
+            not_shown=f"The {len(rows) - len(shown)} points before {shown[0][0]} are not in this list, which would "
+            "be too long; the summary, if there is one, counts them. Ask for a range that ends there to see them.",
+        )
     return payload
 
 

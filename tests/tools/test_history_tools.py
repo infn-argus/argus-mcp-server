@@ -248,3 +248,76 @@ async def test_plot_unarchived_pv_is_a_clear_error(app_context):
     respx.get(_ARCHIVER).mock(side_effect=_archiver_by_pv({}))
     payload = json.loads((await _plot(app_context, {"pvs": ["NOPE"], **_RANGE}))[0].text)
     assert payload["code"] == "validation_error" and "NOPE" in payload["message"]
+
+
+# --- get_history: what one answer may carry ---
+
+
+def _samples(values):
+    return [{"secs": 1795696848 + n, "nanos": 0, "val": v, "severity": 0} for n, v in enumerate(values)]
+
+
+def _archiver_answers(data):
+    return respx.get(_ARCHIVER).mock(return_value=httpx.Response(200, json=[{"meta": {}, "data": data}]))
+
+
+@respx.mock
+async def test_get_history_shares_the_points_among_the_pvs_and_says_so(app_context):
+    route = _archiver_answers([_bin(1795696848 + n, 1.0, 0.5, 9.5, 10) for n in range(60)])
+    payload = await _history(app_context, {"pv_name": "A", "compare_with": ["B", "C", "D", "E", "F"]})
+    assert {c.request.url.params["pv"] for c in route.calls} == {f"optimized_60({pv})" for pv in "ABCDEF"}
+    assert "60 points per PV instead of 120" in payload["points_reduced"]
+    assert payload["series"][0]["summary"]["max"] == 9.5
+
+
+@respx.mock
+async def test_get_history_limits_a_request_for_too_many_points(app_context):
+    route = _archiver_answers([_bin(1795696848 + n, 1.0, 0.5, 9.5, 10) for n in range(360)])
+    payload = await _history(app_context, {"pv_name": "A", "max_points": 2000})
+    assert route.calls.last.request.url.params["pv"] == "optimized_360(A)"
+    assert payload["point_count"] == 360 and "instead of 2000" in payload["points_reduced"]
+    assert "not_shown" not in payload
+
+
+@respx.mock
+async def test_get_history_says_nothing_of_a_limit_that_changed_nothing(app_context):
+    # Fewer samples than points: all of them came back.
+    _archiver_answers(_samples([1.0, 2.0]))
+    assert "points_reduced" not in await _history(app_context, {"pv_name": "A", "max_points": 2000})
+    assert "points_reduced" not in await _history(app_context, {"pv_name": "A"})
+
+
+@respx.mock
+async def test_get_history_of_texts_keeps_the_newest_and_says_what_is_missing(app_context):
+    # The archiver does not down-sample texts: it returns every sample.
+    _archiver_answers(_samples([f"state {n} " + "x" * 60 for n in range(5000)]))
+    payload = await _history(app_context, {"pv_name": "LAB:STATE"})
+    shown = payload["points"]
+    assert shown[-1][1].startswith("state 4999 ")
+    assert len(shown) == payload["point_count"] < payload["samples_in_range"] == 5000
+    assert f"{5000 - len(shown)} points before {shown[0][0]}" in payload["not_shown"]
+    assert len(json.dumps(payload)) < 40_000
+
+
+@respx.mock
+async def test_get_history_summary_counts_the_points_not_shown(app_context):
+    _archiver_answers(_samples([-7.0] + [1.0] * 4999))
+    payload = await _history(app_context, {"pv_name": "A"})
+    assert "not_shown" in payload and payload["summary"]["min"] == -7.0
+
+
+@respx.mock
+async def test_get_history_of_a_waveform_shows_its_first_elements(app_context):
+    _archiver_answers(_samples([[0.123456789] * 2048]))
+    payload = await _history(app_context, {"pv_name": "LAB:WAVEFORM"})
+    assert payload["points"][0][1] == [0.123457] * 10 + ["... 2048 elements in all"]
+
+
+@respx.mock
+async def test_get_history_says_when_alarms_are_not_all_listed(app_context):
+    data = _samples([1.0] * 80)
+    for point in data[:70]:
+        point["severity"] = 2
+    _archiver_answers(data)
+    payload = await _history(app_context, {"pv_name": "A"})
+    assert len(payload["alarm_points"]) == 50 and "first 50 of 70" in payload["alarm_points_note"]

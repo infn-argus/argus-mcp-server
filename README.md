@@ -71,7 +71,7 @@ input schemas, enforced by
 | `device_status` | Quick health snapshot: live PVs + pod status |
 | `diagnose_device` | Full cross-system diagnostic report, one call |
 | `beamline_status` | Aggregate status across a group of devices |
-| `get_history` | Historical trend of a PV (Archiver Appliance), down-sampled by the archiver to at most `max_points` time bins (mean/min/max/count) - chart-ready for any range; `compare_with` adds PVs, and `viewer_url` opens them all in the archiver's own viewer |
+| `get_history` | Historical trend of a PV (Archiver Appliance), down-sampled by the archiver to at most `max_points` time bins (mean/min/max/count) - chart-ready for any range; `compare_with` adds PVs, and `viewer_url` opens them all in the archiver's own viewer; at most 360 points in one answer, shared by its PVs |
 | `plot_pv_history` | Charts of archived PVs computed and drawn by ARGUS - trend, difference (A-B), scatter (correlation, fit), histogram (percentiles), fft (dominant periods) - shown inline in the chat as an interactive page (MCP `ui://` resource), with the numbers behind it |
 | `get_alarm_history` | Recent alarm-tagged logbook entries for a device |
 | `create_logbook_entry` | Post a new entry to the operations logbook (as the signed-in user, when their token is forwarded); `charts` attaches charts of archived PVs, drawn by ARGUS as PNG and shown in the entry |
@@ -86,7 +86,7 @@ input schemas, enforced by
 | `machine_summary` | Machine-wide IOC health + recent alarm counts |
 | `execute_procedure` | Run a named, pre-approved operational procedure (scaffolded; no procedures ship yet — see [ADR context](docs/adr/)) |
 | `search_documentation` | Search technical documentation (local TF-IDF by default, or RAGFLOW — see [providers.md](docs/providers.md)) |
-| `list_beamline_devices` | Structured device inventory (IOCs, zones, devgroup/devfunc) parsed from a beamline's deploy YAML, or read from the ARGUS Knowledge Hub |
+| `list_beamline_devices` | Structured device inventory (IOCs, zones, devgroup/devfunc) parsed from a beamline's deploy YAML, or read from the ARGUS Knowledge Hub. A long list names every device, grouped by what they share; `name` gives all the fields of one |
 | `list_knowledge_hub_workspaces` | The ARGUS Knowledge Hub workspaces this server reads from (only when the hub is configured) |
 | `where_is` | Where an object physically is (rack, room, floor, building) and how far others are from it, from the Knowledge Hub, by its hub key; the floor plan with them marked is shown in the chat (only when the hub is configured) |
 | `get_config_history` | Read a beamline config file, its git history, or a commit's diff (GitHub/GitLab). A long file comes back as an outline with line numbers; `search` returns the entries that contain a text, `start_line` a part |

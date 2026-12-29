@@ -22,6 +22,7 @@ from mcp.types import EmbeddedResource, TextContent, TextResourceContents, Tool
 
 from argus.core.context import AppContext
 from argus.core.errors import ArgusError
+from argus.core.json_text import json_text
 from argus.core.redact import redact
 from argus.core.request_context import current_caller_token, request_scope, writes_need_confirmation
 from argus.mcp_server.confirmation import CONFIRMATION_ARG, ConfirmationStore, caller_key
@@ -277,8 +278,7 @@ def _success_response(result: dict[str, Any]) -> TextContent:
     # Credentials found in a repo or a log are hidden here, once for every tool. Confirmation previews are
     # not touched: the person must see exactly what they approve, and it is their own request.
     payload = redact(_sanitize({"status": "success", **result}))
-    text = json.dumps(payload, indent=2, default=_json_default, allow_nan=False)
-    return TextContent(type="text", text=text)
+    return TextContent(type="text", text=json_text(payload, default=_json_default))
 
 
 def _error_response(code: str, message: str) -> TextContent:
